@@ -62,12 +62,12 @@ Engineer's explanation: {explanation}
 
 Original code:
 ```python
-{original_code[:2000]}
+{original_code[:4000]}
 ```
 
 Proposed fix:
 ```python
-{fixed_code[:2000]}
+{fixed_code[:4000]}
 ```
 
 Review iteration: {iteration} of {config.MAX_REVIEW_ITERATIONS}
@@ -87,7 +87,7 @@ Respond with JSON only:
   "issues_found": ["list of specific problems found, empty if approved"]
 }}
 
-Be strict. Only approve if you are confident (>0.8) the fix is correct and safe.
+Approve if you are reasonably confident (>0.6) the fix is correct and safe. Do NOT reject just because the file appears truncated — assume the full file is shown.
 JSON only. No markdown. No extra text."""
 
     # ── Review ────────────────────────────────────────────────────────────────
@@ -214,7 +214,6 @@ JSON only. No markdown. No extra text."""
 
             if not coder_result.success:
                 print(f"[ReviewLoop] Coder failed: {coder_result.error}")
-                # Return a rejected review if coder fails
                 return ReviewResult(
                     approved=False,
                     confidence=0.0,

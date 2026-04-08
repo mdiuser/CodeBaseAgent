@@ -1,11 +1,14 @@
 import json
+import re
 import sys
+import time
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 
 from google import genai
 from google.genai import types
+from groq import Groq
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import config
@@ -38,6 +41,33 @@ class TestWriterResult:
 class TestWriterAgent:
     def __init__(self):
         self.client = genai.Client(api_key=config.GEMINI_API_KEY)
+        self.groq = Groq(api_key=config.GROQ_API_KEY)
+
+    def _call_llm(self, prompt: str) -> str:
+        """Call Gemini Flash. On repeated 429s fall back to Groq."""
+        try:
+            response = self.client.models.generate_content(
+                model=config.GEMINI_FLASH,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.2,
+                    max_output_tokens=3000,
+                )
+            )
+            return response.text.strip()
+        except Exception as e:
+            err = str(e)
+            if "429" not in err and "RESOURCE_EXHAUSTED" not in err:
+                raise
+
+        print("[TestWriter] Gemini rate limited. Falling back to Groq...")
+        response = self.groq.chat.completions.create(
+            model=config.GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+            max_tokens=3000,
+        )
+        return response.choices[0].message.content.strip()
 
     def _get_test_file_path(self, source_file: str, repo_path: str) -> str:
         """Derive test file path from source file path."""
@@ -137,15 +167,7 @@ JSON only. No markdown. No extra text."""
         )
 
         try:
-            response = self.client.models.generate_content(
-                model=config.GEMINI_FLASH,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.2,
-                    max_output_tokens=3000,
-                )
-            )
-            raw = response.text.strip()
+            raw = self._call_llm(prompt)
 
             # Strip markdown if present
             if raw.startswith("```"):
