@@ -71,6 +71,12 @@ def validate():
             "Must be a positive integer."
         )
 
+    if not isinstance(NESTING_DEPTH_THRESHOLD, int) or NESTING_DEPTH_THRESHOLD <= 0:
+        raise ValueError(
+            f"Invalid NESTING_DEPTH_THRESHOLD: {NESTING_DEPTH_THRESHOLD}. "
+            "Must be a positive integer."
+        )
+
     if missing:
         raise EnvironmentError(
             f"Missing API keys: {missing}. "
