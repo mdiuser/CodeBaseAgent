@@ -1,0 +1,36 @@
+# LLM APIs
+google-genai>=1.69.0
+groq>=1.1.2
+
+# Code analysis
+radon>=6.0.1
+vulture>=2.16
+tree-sitter>=0.21.3
+tree-sitter-languages>=1.10.2
+libcst>=1.8.6
+
+# Vector search / embeddings
+chromadb>=1.5.5
+sentence-transformers>=5.3.0
+torch>=2.11.0
+numpy>=2.4.4
+
+# Graph & dependency analysis
+networkx>=3.6.1
+
+# Git integration
+GitPython>=3.1.46
+
+# Scheduling
+APScheduler>=3.11.2
+
+# UI
+streamlit>=1.55.0
+
+# Testing
+pytest>=9.0.2
+
+# Env / utilities
+python-dotenv>=1.2.2
+requests>=2.33.0
+tqdm>=4.67.3

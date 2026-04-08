@@ -1,6 +1,8 @@
 import sys
 import json
 import time
+import tkinter as tk
+from tkinter import filedialog
 from pathlib import Path
 from datetime import datetime
 
@@ -28,10 +30,22 @@ def init_state():
         "active_fix": None,
         "fix_history": [],
         "log": [],
+        "auto_fix_running": False,
+        "auto_fix_progress": [],
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def pick_folder() -> str:
+    """Open a native OS folder picker and return the selected path."""
+    root = tk.Tk()
+    root.withdraw()
+    root.wm_attributes("-topmost", True)
+    folder = filedialog.askdirectory(title="Select Repository Folder")
+    root.destroy()
+    return folder or ""
 
 init_state()
 
@@ -82,11 +96,30 @@ with st.sidebar:
     st.title("🧬 Codebase Agent")
     st.divider()
 
+    # Initialise the text input key once
+    if "repo_input_box" not in st.session_state:
+        st.session_state.repo_input_box = (
+            st.session_state.repo_path
+            or str(Path.home() / "Desktop" / "codebase-agent")
+        )
+
+    # Folder picker row
+    pick_col, _ = st.columns([1, 3])
+    with pick_col:
+        if st.button("📁 Browse", use_container_width=True):
+            picked = pick_folder()
+            if picked:
+                st.session_state.repo_input_box = picked   # same key as text_input
+                st.session_state.repo_path = picked
+                st.rerun()
+
     repo_input = st.text_input(
         "Repository Path",
-        value=st.session_state.repo_path or str(Path.home() / "Desktop" / "codebase-agent"),
         placeholder="/path/to/your/repo",
+        key="repo_input_box",
     )
+    # Keep repo_path in sync with whatever is typed
+    st.session_state.repo_path = repo_input
 
     col1, col2 = st.columns(2)
     with col1:
@@ -95,7 +128,6 @@ with st.sidebar:
                 with st.spinner("Connecting..."):
                     if load_agent(repo_input):
                         st.success("Connected!")
-                        # Load existing scan if available
                         existing = load_last_scan(repo_input)
                         if existing:
                             st.session_state.scan_results = existing
@@ -154,6 +186,80 @@ with st.sidebar:
                 st.rerun()
             except Exception as e:
                 st.error(f"Plan failed: {e}")
+
+    st.divider()
+
+    # Auto-Fix All
+    st.subheader("Auto Mode")
+    plan_obj = st.session_state.plan
+    n_actionable = len(plan_obj.actionable()) if plan_obj else 0
+
+    if st.button(
+        f"⚡ Auto-Fix All ({n_actionable} issues)",
+        use_container_width=True,
+        disabled=(st.session_state.agent is None or plan_obj is None or n_actionable == 0),
+        type="primary",
+    ):
+        scan_id = (st.session_state.scan_results or {}).get("scan_id", "manual")
+        items = plan_obj.actionable()
+        st.session_state.auto_fix_progress = []
+        progress_bar = st.progress(0, text="Starting auto-fix...")
+
+        from agents.coder import QuotaExhaustedException
+        quota_exhausted = False
+
+        for idx, item in enumerate(items):
+            if quota_exhausted:
+                break
+
+            issue = item if isinstance(item, dict) else item.__dict__
+            label = f"{issue.get('file')}:{issue.get('line')} [{issue.get('issue_type')}]"
+            progress_bar.progress(idx / len(items), text=f"Fixing {label}...")
+
+            try:
+                fix_result = st.session_state.agent.fix_issue(issue, scan_id)
+                status = fix_result.get("status")
+
+                if status == "ready_for_approval":
+                    success = st.session_state.agent.apply_fix(
+                        fix_branch=fix_result.get("fix_branch"),
+                        fix_id=fix_result.get("fix_id", 0),
+                        issue_id=issue.get("id", 0),
+                    )
+                    entry = {"label": label, "status": "applied" if success else "merge_failed",
+                             "explanation": fix_result.get("explanation", "")}
+                else:
+                    # Check if the failure was due to quota exhaustion
+                    err = fix_result.get("error", "")
+                    if "QuotaExhausted" in err or ("Both Gemini" in err and "Groq" in err):
+                        quota_exhausted = True
+                        entry = {"label": label, "status": "quota_exhausted", "explanation": err}
+                    else:
+                        entry = {"label": label, "status": status, "explanation": err}
+
+            except QuotaExhaustedException as e:
+                quota_exhausted = True
+                entry = {"label": label, "status": "quota_exhausted", "explanation": str(e)}
+            except Exception as e:
+                entry = {"label": label, "status": "error", "explanation": str(e)}
+
+            st.session_state.auto_fix_progress.append(entry)
+            log(f"Auto-fix {entry['status']}: {label}")
+
+        if quota_exhausted:
+            progress_bar.progress(1.0, text="⚠️ Stopped — API quotas exhausted. Try again tomorrow.")
+            st.warning("Both Gemini and Groq daily quotas are exhausted. Remaining issues skipped.")
+        else:
+            progress_bar.progress(1.0, text="Auto-fix complete!")
+        st.rerun()
+
+    # Show auto-fix results
+    if st.session_state.auto_fix_progress:
+        st.divider()
+        for entry in st.session_state.auto_fix_progress:
+            icon = {"applied": "✅", "tests_failed": "❌", "failed": "❌",
+                    "merge_failed": "⚠️", "error": "💥", "quota_exhausted": "🚫"}.get(entry["status"], "⚪")
+            st.caption(f"{icon} {entry['label']} — {entry['status']}")
 
     st.divider()
 

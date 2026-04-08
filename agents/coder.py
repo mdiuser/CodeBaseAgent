@@ -1,11 +1,18 @@
-import json
+import re
 import sys
+import time
+
+
+class QuotaExhaustedException(Exception):
+    """Raised when both Gemini and Groq quotas are exhausted."""
+    pass
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 
 from google import genai
 from google.genai import types
+from groq import Groq
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import config
@@ -40,6 +47,7 @@ class CoderResult:
 class CoderAgent:
     def __init__(self):
         self.client = genai.Client(api_key=config.GEMINI_API_KEY)
+        self.groq = Groq(api_key=config.GROQ_API_KEY)
 
     # ── Read file context ─────────────────────────────────────────────────────
 
@@ -107,16 +115,50 @@ Instructions:
 4. Add a brief docstring if the function lacks one.
 5. Return the COMPLETE fixed file content, not just the changed function.
 
-Respond with JSON only:
-{{
-  "fixed_code": "complete fixed file content here",
-  "function_name": "name of the primary function changed, or null if whole file",
-  "explanation": "one sentence explaining what was changed and why"
-}}
+Respond using EXACTLY this format and nothing else:
 
-JSON only. No markdown. No extra text."""
+FUNCTION: <name of the primary function changed, or null>
+EXPLANATION: <one sentence explaining what was changed and why>
+CODE:
+```python
+<complete fixed file content here>
+```"""
 
         return prompt
+
+    # ── LLM call with Groq fallback ───────────────────────────────────────────
+
+    def _call_llm(self, prompt: str) -> str:
+        """Call Gemini. On repeated 429s fall back to Groq automatically."""
+        try:
+            response = self.client.models.generate_content(
+                model=config.GEMINI_PRO,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    max_output_tokens=8000,
+                )
+            )
+            return response.text.strip()
+        except Exception as e:
+            err = str(e)
+            if "429" not in err and "RESOURCE_EXHAUSTED" not in err:
+                raise
+
+        # Gemini rate limited — fall back to Groq immediately
+        print("[Coder] Gemini rate limited. Falling back to Groq...")
+        try:
+            response = self.groq.chat.completions.create(
+                model=config.GROQ_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=8000,
+            )
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            if "429" in str(e) or "rate_limit" in str(e).lower() or "quota" in str(e).lower():
+                raise QuotaExhaustedException("Both Gemini and Groq quotas exhausted.")
+            raise
 
     # ── Generate fix ──────────────────────────────────────────────────────────
 
@@ -160,27 +202,31 @@ JSON only. No markdown. No extra text."""
               f"({issue.get('issue_type')})")
 
         try:
-            response = self.client.models.generate_content(
-                model=config.GEMINI_PRO,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.1,
-                    max_output_tokens=4000,
-                )
-            )
-            raw = response.text.strip()
+            raw = self._call_llm(prompt)
 
-            # Strip markdown if present
-            if raw.startswith("```"):
-                raw = raw.split("```")[1]
-                if raw.startswith("json"):
-                    raw = raw[4:]
-            raw = raw.strip()
+            # Parse structured format: FUNCTION / EXPLANATION / CODE block
+            function_name = None
+            explanation = ""
+            fixed_code = ""
 
-            data = json.loads(raw)
-            fixed_code = data.get("fixed_code", "").strip()
-            function_name = data.get("function_name")
-            explanation = data.get("explanation", "")
+            fn_match = re.search(r"^FUNCTION:\s*(.+)$", raw, re.MULTILINE)
+            if fn_match:
+                val = fn_match.group(1).strip()
+                function_name = None if val.lower() == "null" else val
+
+            exp_match = re.search(r"^EXPLANATION:\s*(.+)$", raw, re.MULTILINE)
+            if exp_match:
+                explanation = exp_match.group(1).strip()
+
+            code_match = re.search(r"CODE:\s*```(?:python)?\s*\n(.*?)```", raw, re.DOTALL)
+            if code_match:
+                fixed_code = code_match.group(1).strip()
+
+            # Fallback: bare code block anywhere in response
+            if not fixed_code:
+                fallback = re.search(r"```(?:python)?\s*\n(.*?)```", raw, re.DOTALL)
+                if fallback:
+                    fixed_code = fallback.group(1).strip()
 
             if not fixed_code:
                 return CoderResult(
@@ -190,7 +236,7 @@ JSON only. No markdown. No extra text."""
                     original_code=file_content,
                     generated_code="",
                     explanation="",
-                    error="LLM returned empty fixed_code",
+                    error="LLM returned no code block in response.",
                 )
 
             print(f"[Coder] Fix generated. Function: {function_name}. {explanation}")
@@ -204,30 +250,8 @@ JSON only. No markdown. No extra text."""
                 explanation=explanation,
             )
 
-        except json.JSONDecodeError as e:
-            print(f"[Coder] JSON parse error: {e}")
-            # Try to extract code block as fallback
-            import re
-            match = re.search(r"```(?:python)?\s*\n(.*?)```", raw, re.DOTALL)
-            if match:
-                return CoderResult(
-                    success=True,
-                    file=filepath,
-                    function_name=None,
-                    original_code=file_content,
-                    generated_code=match.group(1).strip(),
-                    explanation="Extracted from non-JSON response.",
-                )
-            return CoderResult(
-                success=False,
-                file=filepath,
-                function_name=None,
-                original_code=file_content,
-                generated_code="",
-                explanation="",
-                error=f"JSON parse failed: {e}",
-            )
-
+        except QuotaExhaustedException:
+            raise  # let it propagate up to stop the auto-fix loop
         except Exception as e:
             print(f"[Coder] Error: {e}")
             return CoderResult(

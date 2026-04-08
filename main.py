@@ -8,7 +8,7 @@ import config
 
 from agents.scanner import Scanner
 from agents.planner import PlannerAgent, Plan, PlanItem
-from agents.coder import CoderAgent
+from agents.coder import CoderAgent, QuotaExhaustedException
 from agents.reviewer import ReviewerAgent
 from agents.test_writer import TestWriterAgent
 from core.graph import DependencyGraph
@@ -224,6 +224,9 @@ class CodebaseAgent:
 
             return result
 
+        except QuotaExhaustedException:
+            self.git.rollback_branch(branch, "master")
+            raise  # propagate up to stop the auto-fix loop
         except Exception as e:
             print(f"[Main] Fix pipeline error: {e}")
             self.git.rollback_file(filepath)

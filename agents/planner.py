@@ -6,6 +6,7 @@ from typing import Optional
 
 from google import genai
 from google.genai import types
+from groq import Groq
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import config
@@ -75,6 +76,31 @@ class Plan:
 class PlannerAgent:
     def __init__(self):
         self.client = genai.Client(api_key=config.GEMINI_API_KEY)
+        self.groq = Groq(api_key=config.GROQ_API_KEY)
+
+    def _call_llm(self, prompt: str, max_tokens: int = 1000) -> str:
+        """Call Gemini Flash, fall back to Groq on 429."""
+        try:
+            response = self.client.models.generate_content(
+                model=config.GEMINI_FLASH,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.2,
+                    max_output_tokens=max_tokens,
+                )
+            )
+            return response.text.strip()
+        except Exception as e:
+            if "429" not in str(e) and "RESOURCE_EXHAUSTED" not in str(e):
+                raise
+        print("[Planner] Gemini rate limited. Falling back to Groq...")
+        response = self.groq.chat.completions.create(
+            model=config.GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+            max_tokens=max_tokens,
+        )
+        return response.choices[0].message.content.strip()
 
     # ── Priority scoring ──────────────────────────────────────────────────────
 
@@ -145,16 +171,8 @@ Example format:
 JSON only, no markdown, no explanation."""
 
         try:
-            response = self.client.models.generate_content(
-                model=config.GEMINI_FLASH,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.2,
-                    max_output_tokens=1000,
-                )
-            )
-            raw = response.text.strip()
-            # Strip markdown if present
+            import re
+            raw = self._call_llm(prompt, max_tokens=1000)
             if raw.startswith("```"):
                 raw = raw.split("```")[1]
                 if raw.startswith("json"):
@@ -162,7 +180,6 @@ JSON only, no markdown, no explanation."""
             try:
                 return json.loads(raw.strip())
             except json.JSONDecodeError:
-                import re
                 raw = re.sub(r'[\x00-\x1f\x7f]', ' ', raw)
                 match = re.search(r'\{.*\}', raw, re.DOTALL)
                 if match:
@@ -192,15 +209,7 @@ Issues to fix:
 Be concise and direct. No bullet points."""
 
         try:
-            response = self.client.models.generate_content(
-                model=config.GEMINI_FLASH,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.3,
-                    max_output_tokens=4000,
-                )
-            )
-            return response.text.strip()
+            return self._call_llm(prompt, max_tokens=200)
         except Exception as e:
             print(f"[Planner] Summary error: {e}")
             return f"{len(items)} issue(s) queued for fixing."

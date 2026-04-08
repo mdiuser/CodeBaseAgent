@@ -188,23 +188,32 @@ class GitManager:
 
     def merge_branch(self, fix_branch: str, target_branch: str = "master") -> bool:
         """
-        Merge fix branch into target. Called after user approves.
+        Merge fix branch into target and push to remote. Called after user approves.
         """
         try:
-            current = self.current_branch()
             self.checkout_branch(target_branch)
             self.repo.git.merge(fix_branch, "--no-ff",
                                 m=f"Agent fix merge: {fix_branch}")
             print(f"[Git] Merged '{fix_branch}' into '{target_branch}'")
-            return True
         except Exception as e:
             print(f"[Git] Merge failed: {e}")
-            # Abort merge if in progress
             try:
                 self.repo.git.merge("--abort")
             except Exception:
                 pass
             return False
+
+        # Push to remote if one is configured
+        try:
+            remote = self.repo.remote("origin")
+            remote.push(target_branch)
+            print(f"[Git] Pushed '{target_branch}' to origin")
+        except ValueError:
+            print("[Git] No remote 'origin' configured — skipping push")
+        except Exception as e:
+            print(f"[Git] Push failed (fix is merged locally): {e}")
+
+        return True
 
     # ── Status ────────────────────────────────────────────────────────────────
 
