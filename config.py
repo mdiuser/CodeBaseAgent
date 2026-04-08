@@ -52,6 +52,12 @@ def validate():
             f"Invalid MAX_REVIEW_ITERATIONS: {MAX_REVIEW_ITERATIONS}. "
             "Must be a positive integer."
         )
+    
+    if not isinstance(DEFAULT_SCAN_HOUR, int) or not (0 <= DEFAULT_SCAN_HOUR < 24):
+        raise ValueError(
+            f"Invalid DEFAULT_SCAN_HOUR: {DEFAULT_SCAN_HOUR}. "
+            "Must be an integer between 0 and 23."
+        )
 
     if missing:
         raise EnvironmentError(
