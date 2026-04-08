@@ -65,6 +65,12 @@ def validate():
             "Must be a positive integer."
         )
 
+    if not isinstance(FUNCTION_LENGTH_THRESHOLD, int) or FUNCTION_LENGTH_THRESHOLD <= 0:
+        raise ValueError(
+            f"Invalid FUNCTION_LENGTH_THRESHOLD: {FUNCTION_LENGTH_THRESHOLD}. "
+            "Must be a positive integer."
+        )
+
     if missing:
         raise EnvironmentError(
             f"Missing API keys: {missing}. "
