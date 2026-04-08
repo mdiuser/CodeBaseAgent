@@ -19,7 +19,6 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
 GEMINI_FLASH = "gemini-2.5-flash"       # bulk scanning, planning, test writing
 GEMINI_PRO = "gemini-2.5-flash"         # fix generation (use flash if pro quota hit)
-GROQ_MODEL = "llama-3.3-70b-versatile"  # independent code review + fallback coder
 
 # ── Agent settings ────────────────────────────────────────────────────────────
 
