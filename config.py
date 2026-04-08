@@ -32,7 +32,8 @@ NESTING_DEPTH_THRESHOLD = 4
 
 def validate():
     """
-    Validates that required API keys are present and ensures the data directory exists.
+    Validates that required API keys are present, ensures the data directory exists,
+    and checks critical agent settings.
     """
     missing = []
     if not GEMINI_API_KEY:
@@ -45,6 +46,13 @@ def validate():
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         print(f"[Config] Created data directory: {DATA_DIR}")
 
+    # Validate agent settings
+    if not isinstance(MAX_REVIEW_ITERATIONS, int) or MAX_REVIEW_ITERATIONS <= 0:
+        raise ValueError(
+            f"Invalid MAX_REVIEW_ITERATIONS: {MAX_REVIEW_ITERATIONS}. "
+            "Must be a positive integer."
+        )
+
     if missing:
         raise EnvironmentError(
             f"Missing API keys: {missing}. "
@@ -54,7 +62,7 @@ def validate():
 if __name__ == "__main__":
     try:
         validate()
-        print("[Config] All API keys present.")
-        print(f"[Config] Database path: {DB_PATH}") # Explicitly use DB_PATH
-    except EnvironmentError as e:
+        print("[Config] All API keys and settings are valid.")
+        print(f"[Config] Database path: {DB_PATH}")
+    except (EnvironmentError, ValueError) as e:
         print(f"[Config] {e}")
