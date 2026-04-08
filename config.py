@@ -59,6 +59,12 @@ def validate():
             "Must be an integer between 0 and 23."
         )
 
+    if not isinstance(COMPLEXITY_THRESHOLD, int) or COMPLEXITY_THRESHOLD <= 0:
+        raise ValueError(
+            f"Invalid COMPLEXITY_THRESHOLD: {COMPLEXITY_THRESHOLD}. "
+            "Must be a positive integer."
+        )
+
     if missing:
         raise EnvironmentError(
             f"Missing API keys: {missing}. "
