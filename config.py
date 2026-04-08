@@ -22,7 +22,6 @@ GEMINI_PRO = "gemini-2.5-flash"         # fix generation (use flash if pro quota
 
 # ── Agent settings ────────────────────────────────────────────────────────────
 
-MAX_HEAL_ATTEMPTS = 3
 MAX_REVIEW_ITERATIONS = 3
 DEFAULT_SCAN_HOUR = 2        # 2am daily scan
 COMPLEXITY_THRESHOLD = 10
