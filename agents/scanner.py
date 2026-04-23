@@ -37,6 +37,21 @@ class Issue:
         }
 
 
+# ── ESLint rule → issue_type mapping ─────────────────────────────────────────
+
+def _eslint_rule_to_type(rule_id: str) -> str:
+    dead_code_rules = {"no-unused-vars", "no-unreachable", "no-unused-expressions"}
+    complexity_rules = {"complexity", "max-depth", "max-lines-per-function"}
+    security_rules   = {"no-eval", "no-implied-eval", "no-new-func"}
+    if rule_id in dead_code_rules:
+        return "dead_code"
+    if rule_id in complexity_rules:
+        return "complexity"
+    if rule_id in security_rules:
+        return "security"
+    return "style"
+
+
 # ── Language map for tree-sitter ──────────────────────────────────────────────
 
 EXTENSION_TO_LANGUAGE = {
@@ -45,6 +60,12 @@ EXTENSION_TO_LANGUAGE = {
     ".ts":   "typescript",
     ".go":   "go",
     ".rs":   "rust",
+    ".java": "java",
+    ".cpp":  "cpp",
+    ".cxx":  "cpp",
+    ".cc":   "cpp",
+    ".c":    "c",
+    ".php":  "php",
 }
 
 
@@ -82,6 +103,34 @@ class Scanner:
         except Exception as e:
             print(f"[Scanner] Git diff failed ({e}), scanning all files.")
             return self._get_all_files()
+
+    def _expand_with_dependents(self, files: list[Path]) -> list[Path]:
+        """
+        Given a list of changed files, also include their direct dependents
+        from the dependency graph (files that import the changed files).
+        Keeps the result deduplicated and bounded to supported extensions.
+        """
+        try:
+            from core.graph import DependencyGraph
+            dg = DependencyGraph(str(self.repo_path))
+            dg.build()
+
+            extra: set[Path] = set()
+            for f in files:
+                rel = str(f.relative_to(self.repo_path))
+                impact = dg.get_impact_radius(rel)
+                for dep in impact.get("direct_dependents", []):
+                    dep_path = self.repo_path / dep
+                    if dep_path.exists() and dep_path.suffix in EXTENSION_TO_LANGUAGE:
+                        extra.add(dep_path)
+
+            added = extra - set(files)
+            if added:
+                print(f"[Scanner] Graph-aware: adding {len(added)} dependent file(s) to scan.")
+            return list(set(files) | added)
+        except Exception as e:
+            print(f"[Scanner] Graph expansion failed ({e}), using original file list.")
+            return files
 
     def _get_all_files(self) -> list[Path]:
         files = []
@@ -172,23 +221,35 @@ class Scanner:
 
     def _check_nesting(self, tree, filepath, lines, lang_name) -> list[Issue]:
         issues = []
-        source_lines = lines
+
+        # Control flow node types per language
+        nesting_nodes = {
+            "python":     {"if_statement", "for_statement", "while_statement", "try_statement", "with_statement"},
+            "javascript": {"if_statement", "for_statement", "for_in_statement", "for_of_statement", "while_statement", "do_statement", "try_statement", "switch_statement"},
+            "typescript": {"if_statement", "for_statement", "for_in_statement", "for_of_statement", "while_statement", "do_statement", "try_statement", "switch_statement"},
+            "java":       {"if_statement", "for_statement", "enhanced_for_statement", "while_statement", "do_statement", "try_statement", "switch_expression"},
+            "cpp":        {"if_statement", "for_statement", "range_based_for_statement", "while_statement", "do_statement", "try_statement", "switch_statement"},
+            "c":          {"if_statement", "for_statement", "while_statement", "do_statement", "switch_statement"},
+            "php":        {"if_statement", "for_statement", "foreach_statement", "while_statement", "do_statement", "try_statement", "switch_statement"},
+            "go":         {"if_statement", "for_statement", "type_switch_statement", "select_statement"},
+            "rust":       {"if_expression", "for_expression", "while_expression", "match_expression", "loop_expression"},
+        }
+        target = nesting_nodes.get(lang_name, set())
 
         def get_depth(node, depth=0):
-            if node.type in ("if_statement", "for_statement", "while_statement",
-                             "try_statement", "with_statement"):
+            if node.type in target:
                 depth += 1
             if depth > 4:
                 issues.append(Issue(
                     file=str(filepath.relative_to(self.repo_path)),
                     line=node.start_point[0] + 1,
-                    issue_type="style",
+                    issue_type="deep_nesting",
                     severity="medium",
                     description=f"Deeply nested block (depth {depth}) — consider refactoring",
                     language=lang_name,
                     extra={"depth": depth},
                 ))
-                return  # don't recurse further, already flagged
+                return
             for child in node.children:
                 get_depth(child, depth)
 
@@ -198,11 +259,15 @@ class Scanner:
     def _check_long_functions(self, tree, filepath, lines, lang_name) -> list[Issue]:
         issues = []
         fn_types = {
-            "python": ["function_definition"],
-            "javascript": ["function_declaration", "arrow_function", "method_definition"],
-            "typescript": ["function_declaration", "arrow_function", "method_definition"],
-            "go": ["function_declaration", "method_declaration"],
-            "rust": ["function_item"],
+            "python":     ["function_definition"],
+            "javascript": ["function_declaration", "arrow_function", "method_definition", "function_expression"],
+            "typescript": ["function_declaration", "arrow_function", "method_definition", "function_expression"],
+            "java":       ["method_declaration", "constructor_declaration"],
+            "cpp":        ["function_definition"],
+            "c":          ["function_definition"],
+            "php":        ["function_definition", "method_declaration"],
+            "go":         ["function_declaration", "method_declaration"],
+            "rust":       ["function_item"],
         }
         target_types = fn_types.get(lang_name, [])
 
@@ -236,18 +301,192 @@ class Scanner:
         walk(tree.root_node)
         return issues
 
+    # ── ESLint: JavaScript / TypeScript static analysis ───────────────────────
+
+    def _analyze_js_eslint(self, js_files: list[Path]) -> list[Issue]:
+        """
+        Run ESLint on JS/TS files via npx. Returns issues parsed from JSON output.
+        Skips silently if ESLint/npx is not available.
+        """
+        if not js_files:
+            return []
+
+        # Check npx is available
+        npx = subprocess.run(["which", "npx"], capture_output=True, text=True)
+        if npx.returncode != 0:
+            print("[Scanner] npx not found — skipping ESLint analysis.")
+            return []
+
+        file_paths = [str(f) for f in js_files]
+        eslint_rules = json.dumps({
+            "no-unused-vars": "warn",
+            "no-undef": "error",
+            "no-console": "warn",
+            "no-unreachable": "error",
+            "eqeqeq": "warn",
+            "no-var": "warn",
+            "prefer-const": "warn",
+        })
+        eslint_envs = "es2020,node,browser"
+
+        try:
+            result = subprocess.run(
+                ["npx", "eslint", "--format", "json",
+                 "--rule", eslint_rules,
+                 "--env", eslint_envs] + file_paths,
+                capture_output=True, text=True,
+                cwd=str(self.repo_path),
+                timeout=60,
+                env={**os.environ, "ESLINT_USE_FLAT_CONFIG": "false"},
+            )
+            # ESLint exits non-zero when there are warnings/errors — that's expected
+            stderr_clean = "\n".join(
+                l for l in result.stderr.splitlines()
+                if "ESLintRCWarning" not in l and "DeprecationWarning" not in l
+                and "(node:" not in l and "Use `node" not in l
+            )
+            if stderr_clean.strip():
+                print(f"[Scanner] ESLint stderr: {stderr_clean[:200]}")
+
+            raw = result.stdout.strip()
+            if not raw:
+                return []
+
+            data = json.loads(raw)
+        except subprocess.TimeoutExpired:
+            print("[Scanner] ESLint timed out.")
+            return []
+        except Exception as e:
+            print(f"[Scanner] ESLint failed: {e}")
+            return []
+
+        issues = []
+        severity_map = {1: "low", 2: "high"}  # ESLint: 1=warn, 2=error
+
+        for file_result in data:
+            fpath_str = file_result.get("filePath", "")
+            try:
+                rel = str(Path(fpath_str).relative_to(self.repo_path))
+            except ValueError:
+                rel = fpath_str
+
+            lang = "typescript" if fpath_str.endswith((".ts", ".tsx")) else "javascript"
+
+            for msg in file_result.get("messages", []):
+                rule_id = msg.get("ruleId") or "eslint"
+                sev = severity_map.get(msg.get("severity", 1), "low")
+                issue_type = _eslint_rule_to_type(rule_id)
+                issues.append(Issue(
+                    file=rel,
+                    line=msg.get("line", 0),
+                    issue_type=issue_type,
+                    severity=sev,
+                    description=f"[{rule_id}] {msg.get('message', '')}",
+                    language=lang,
+                    extra={"rule": rule_id, "column": msg.get("column", 0)},
+                ))
+
+        print(f"[Scanner] ESLint: {len(issues)} issue(s) in {len(js_files)} JS/TS file(s).")
+        return issues
+
     # ── Main scan ─────────────────────────────────────────────────────────────
 
     def scan(self, full_scan: bool = False) -> list[Issue]:
+        from core.syntax_checker import SyntaxChecker
+        from core.security_scanner import SecurityScanner
+
         files = self._get_all_files() if full_scan else self.get_changed_files()
+
+        # ── Graph-aware incremental expansion ────────────────────────────────
+        # For non-full scans, also re-scan files that *import* changed files,
+        # because a change can break its dependents even if they weren't edited.
+        if not full_scan and files:
+            files = self._expand_with_dependents(files)
+
         print(f"[Scanner] Scanning {len(files)} file(s)...")
 
         all_issues: list[Issue] = []
+
+        # ── Pass 1: Syntax + bug checker (all languages) ──────────────────────
+        checker = SyntaxChecker(str(self.repo_path))
+        syntax_issues = checker.check_files(files)
+        syntax_files_with_errors = set()
+        for si in syntax_issues:
+            all_issues.append(Issue(
+                file=si.file,
+                line=si.line,
+                issue_type=si.issue_type,
+                severity=si.severity,
+                description=si.description,
+                language=si.language,
+                extra={"error_class": si.error_class, "col": si.col},
+            ))
+            if si.issue_type == "syntax_error":
+                syntax_files_with_errors.add(si.file)
+
+        # ── Pass 2: Python static analysis (skip files with syntax errors) ───
         for filepath in files:
-            print(f"  → {filepath.relative_to(self.repo_path)}")
+            rel = str(filepath.relative_to(self.repo_path))
+            if rel in syntax_files_with_errors:
+                print(f"  → {rel} [skipping static analysis — syntax errors present]")
+                continue
+            print(f"  → {rel}")
             all_issues += self._analyze_complexity(filepath)
             all_issues += self._analyze_dead_code(filepath)
             all_issues += self._analyze_ast(filepath)
+
+        # ── Pass 3: JS/TS ESLint batch (skip files already checked by tsc/node) ─
+        js_files = [
+            f for f in files
+            if f.suffix in (".js", ".jsx", ".mjs", ".ts", ".tsx")
+            and str(f.relative_to(self.repo_path)) not in syntax_files_with_errors
+        ]
+        if js_files:
+            eslint_issues = self._analyze_js_eslint(js_files)
+            existing = {(i.file, i.line) for i in all_issues}
+            for issue in eslint_issues:
+                if (issue.file, issue.line) not in existing:
+                    all_issues.append(issue)
+                    existing.add((issue.file, issue.line))
+
+        # ── Pass 4: Security scanning (Bandit + Semgrep + npm audit + safety) ─
+        print(f"[Scanner] Running security scan...")
+        sec_scanner = SecurityScanner(str(self.repo_path))
+        sec_issues_raw = sec_scanner.scan(files)
+        existing = {(i.file, i.line, i.description[:60]) for i in all_issues}
+        for iss in sec_issues_raw:
+            key = (iss["file"], iss["line"], iss["description"][:60])
+            if key not in existing:
+                existing.add(key)
+                all_issues.append(Issue(
+                    file=iss["file"],
+                    line=iss["line"],
+                    issue_type="security",
+                    severity=iss["severity"],
+                    description=iss["description"],
+                    language=iss.get("language", "unknown"),
+                    extra=iss.get("extra", {}),
+                ))
+
+        # ── Pass 5: Duplicate / clone detection ──────────────────────────────
+        print(f"[Scanner] Running duplicate code detection...")
+        from core.duplicate_detector import DuplicateDetector
+        dup_detector = DuplicateDetector(str(self.repo_path))
+        dup_issues_raw = dup_detector.scan(files)
+        existing_keys = {(i.file, i.line, i.description[:60]) for i in all_issues}
+        for iss in dup_issues_raw:
+            key = (iss["file"], iss["line"], iss["description"][:60])
+            if key not in existing_keys:
+                existing_keys.add(key)
+                all_issues.append(Issue(
+                    file=iss["file"],
+                    line=iss["line"],
+                    issue_type="duplicate",
+                    severity="low",
+                    description=iss["description"],
+                    language=iss.get("language", "unknown"),
+                    extra=iss.get("extra", {}),
+                ))
 
         print(f"[Scanner] Found {len(all_issues)} issue(s).")
         return all_issues

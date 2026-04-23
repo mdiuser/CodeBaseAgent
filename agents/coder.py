@@ -57,6 +57,52 @@ class CoderAgent:
             return path.read_text(encoding="utf-8", errors="ignore")
         return ""
 
+    def _get_git_diff(self, repo_path: str, filepath: str) -> str:
+        """Return recent git diff for the file (last commit vs working tree)."""
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["git", "diff", "HEAD", "--", filepath],
+                cwd=repo_path, capture_output=True, text=True, timeout=10
+            )
+            diff = result.stdout.strip()
+            if not diff:
+                # Try staged diff
+                result = subprocess.run(
+                    ["git", "diff", "--cached", "--", filepath],
+                    cwd=repo_path, capture_output=True, text=True, timeout=10
+                )
+                diff = result.stdout.strip()
+            return diff[:1500] if diff else ""
+        except Exception:
+            return ""
+
+    def _get_dependent_signatures(self, repo_path: str, filepath: str) -> str:
+        """Return function signatures from files that import this file."""
+        try:
+            from core.graph import DependencyGraph
+            dg = DependencyGraph(repo_path)
+            dg.build()
+            radius = dg.get_impact_radius(filepath)
+            dependents = radius.get("direct_dependents", [])[:3]
+            if not dependents:
+                return ""
+            lines = ["\nFiles that depend on this module (may break if signatures change):"]
+            for dep in dependents:
+                dep_path = Path(repo_path) / dep
+                if dep_path.exists():
+                    content = dep_path.read_text(encoding="utf-8", errors="ignore")
+                    # Extract first 8 lines with import/function defs as a signature summary
+                    sig_lines = [
+                        l for l in content.splitlines()
+                        if l.strip().startswith(("def ", "class ", "import ", "from ", "function ", "export "))
+                    ][:6]
+                    if sig_lines:
+                        lines.append(f"\n{dep}:\n" + "\n".join(f"  {s}" for s in sig_lines))
+            return "\n".join(lines) if len(lines) > 1 else ""
+        except Exception:
+            return ""
+
     # ── Build prompt ──────────────────────────────────────────────────────────
 
     def _build_prompt(
@@ -66,11 +112,12 @@ class CoderAgent:
         rag_context: list[dict],
         reviewer_feedback: Optional[str] = None,
         previous_attempt: Optional[str] = None,
+        repo_path: str = "",
     ) -> str:
 
         context_text = ""
         if rag_context:
-            context_text = "\n\nRelated code from codebase:\n"
+            context_text = "\n\nRelated code from codebase (for context only — do not copy blindly):\n"
             for hit in rag_context[:4]:
                 context_text += (
                     f"\n--- {hit['metadata']['file']}:"
@@ -78,6 +125,18 @@ class CoderAgent:
                     f"{hit['metadata']['end_line']} ---\n"
                     f"{hit['text'][:400]}\n"
                 )
+
+        # Git diff context — shows what recently changed in this file
+        git_diff_text = ""
+        if repo_path:
+            diff = self._get_git_diff(repo_path, issue.get("file", ""))
+            if diff:
+                git_diff_text = f"\n\nRecent git diff for this file (for context):\n```diff\n{diff}\n```"
+
+        # Dependent signatures — callers that could break if we change signatures
+        dep_sig_text = ""
+        if repo_path:
+            dep_sig_text = self._get_dependent_signatures(repo_path, issue.get("file", ""))
 
         feedback_text = ""
         if reviewer_feedback and previous_attempt:
@@ -91,7 +150,60 @@ Reviewer feedback (you MUST address this):
 {reviewer_feedback}
 """
 
-        prompt = f"""You are an expert Python engineer. Fix the following code issue.
+        lang = issue.get("language", "python")
+        lang_label = {
+            "python": "Python", "javascript": "JavaScript/Node.js",
+            "typescript": "TypeScript", "java": "Java",
+            "cpp": "C++", "c": "C", "php": "PHP (Laravel)",
+            "go": "Go", "rust": "Rust",
+        }.get(lang, lang.capitalize())
+        fence = {
+            "python": "python", "javascript": "javascript",
+            "typescript": "typescript", "java": "java",
+            "cpp": "cpp", "c": "c", "php": "php",
+            "go": "go", "rust": "rust",
+        }.get(lang, lang)
+
+        # One-shot example tailored to the issue type
+        _EXAMPLES = {
+            "undefined_name": (
+                "# Before\nimport os\nimport sys  # unused\n\ndef greet():\n    print('hi')\n",
+                "# After\nimport os\n\ndef greet():\n    print('hi')\n",
+                "Removed unused import 'sys'.",
+            ),
+            "dead_code": (
+                "def helper():\n    pass  # never called\n\ndef main():\n    print('hello')\n",
+                "def main():\n    print('hello')\n",
+                "Removed dead function 'helper' that was never called.",
+            ),
+            "security": (
+                "import hashlib\ndef hash_pw(pw):\n    return hashlib.md5(pw.encode()).hexdigest()\n",
+                "import hashlib\ndef hash_pw(pw):\n    return hashlib.sha256(pw.encode()).hexdigest()\n",
+                "Replaced weak MD5 hash with SHA256.",
+            ),
+            "complexity": (
+                "def calc(a, b, op):\n    if op=='add':\n        if a>0:\n            if b>0:\n                if a+b>10:\n                    return 'big'\n    return 'other'\n",
+                "def _is_big_positive_sum(a, b):\n    return a > 0 and b > 0 and a + b > 10\n\ndef calc(a, b, op):\n    if op == 'add' and _is_big_positive_sum(a, b):\n        return 'big'\n    return 'other'\n",
+                "Extracted nested condition into helper to reduce complexity.",
+            ),
+        }
+        ex = _EXAMPLES.get(issue.get("issue_type", ""))
+        example_text = ""
+        if ex:
+            before, after, expl = ex
+            example_text = f"""
+Example of this type of fix:
+BEFORE:
+```{fence}
+{before}```
+AFTER:
+```{fence}
+{after}```
+Explanation: {expl}
+"""
+
+        prompt = f"""You are an expert {lang_label} engineer. Fix the following code issue.
+{example_text}
 
 Issue:
 - File: {issue.get('file')}
@@ -102,25 +214,26 @@ Issue:
 - Fix strategy: {issue.get('fix_strategy', 'Refactor to improve quality.')}
 
 Current file content:
-```python
+```{fence}
 {file_content}
 ```
+{git_diff_text}
+{dep_sig_text}
 {context_text}
 {feedback_text}
 
 Instructions:
 1. Fix ONLY the specific issue described. Do not change unrelated code.
-2. Preserve all existing functionality exactly.
-3. Keep the same function signatures unless the issue requires changing them.
-4. Add a brief docstring if the function lacks one.
-5. Return the COMPLETE fixed file content, not just the changed function.
+2. Preserve all existing functionality and public function signatures exactly.
+3. If dependents are listed above, do NOT change the signatures of functions they call.
+4. Return the COMPLETE fixed file content, not just the changed function.
 
 Respond using EXACTLY this format and nothing else:
 
 FUNCTION: <name of the primary function changed, or null>
 EXPLANATION: <one sentence explaining what was changed and why>
 CODE:
-```python
+```{fence}
 <complete fixed file content here>
 ```"""
 
@@ -195,6 +308,7 @@ CODE:
             rag_context=rag_context,
             reviewer_feedback=reviewer_feedback,
             previous_attempt=previous_attempt,
+            repo_path=repo_path,
         )
 
         attempt_type = "revision" if reviewer_feedback else "initial fix"
@@ -218,13 +332,14 @@ CODE:
             if exp_match:
                 explanation = exp_match.group(1).strip()
 
-            code_match = re.search(r"CODE:\s*```(?:python)?\s*\n(.*?)```", raw, re.DOTALL)
+            _fence = r"```(?:python|javascript|js|typescript|ts|jsx|tsx|java|cpp|c\+\+|c|php|go|rust)?"
+            code_match = re.search(rf"CODE:\s*{_fence}\s*\n(.*?)```", raw, re.DOTALL)
             if code_match:
                 fixed_code = code_match.group(1).strip()
 
-            # Fallback: bare code block anywhere in response
+            # Fallback: any code block anywhere in response
             if not fixed_code:
-                fallback = re.search(r"```(?:python)?\s*\n(.*?)```", raw, re.DOTALL)
+                fallback = re.search(rf"{_fence}\s*\n(.*?)```", raw, re.DOTALL)
                 if fallback:
                     fixed_code = fallback.group(1).strip()
 

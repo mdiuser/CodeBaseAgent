@@ -26,12 +26,15 @@ def init_state():
         "agent": None,
         "repo_path": "",
         "scan_results": None,
+        "runtime_scan_results": None,
         "plan": None,
         "active_fix": None,
         "fix_history": [],
         "log": [],
         "auto_fix_running": False,
         "auto_fix_progress": [],
+        "confidence_threshold": 0.85,
+        "max_auto_fix": 5,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -59,6 +62,70 @@ def log(msg: str):
 def severity_badge(severity: str) -> str:
     colors = {"high": "🔴", "medium": "🟡", "low": "🟢"}
     return colors.get(severity, "⚪")
+
+def _render_diff(unified_diff: str, filename: str = ""):
+    """Render a unified diff as a visual side-by-side HTML table."""
+    import difflib, html as html_mod
+
+    # Parse unified diff back into before/after lines
+    before_lines, after_lines = [], []
+    for line in unified_diff.splitlines():
+        if line.startswith("---") or line.startswith("+++") or line.startswith("@@"):
+            continue
+        if line.startswith("-"):
+            before_lines.append(line[1:])
+        elif line.startswith("+"):
+            after_lines.append(line[1:])
+        else:
+            before_lines.append(line[1:] if line.startswith(" ") else line)
+            after_lines.append(line[1:] if line.startswith(" ") else line)
+
+    # Build colour-coded HTML table
+    rows = []
+    max_len = max(len(before_lines), len(after_lines))
+    for i in range(max_len):
+        b = before_lines[i] if i < len(before_lines) else ""
+        a = after_lines[i]  if i < len(after_lines)  else ""
+        b_esc = html_mod.escape(b)
+        a_esc = html_mod.escape(a)
+        b_bg = "#ffecec" if b != a else "#f8f8f8"
+        a_bg = "#eaffea" if b != a else "#f8f8f8"
+        rows.append(
+            f'<tr>'
+            f'<td style="background:{b_bg};padding:2px 6px;font-family:monospace;'
+            f'font-size:12px;white-space:pre;border-bottom:1px solid #ddd">{b_esc}</td>'
+            f'<td style="background:{a_bg};padding:2px 6px;font-family:monospace;'
+            f'font-size:12px;white-space:pre;border-bottom:1px solid #ddd">{a_esc}</td>'
+            f'</tr>'
+        )
+
+    table_html = f"""
+    <div style="overflow-x:auto;border:1px solid #ccc;border-radius:6px">
+      <table style="width:100%;border-collapse:collapse">
+        <thead>
+          <tr>
+            <th style="background:#e0e0e0;padding:4px 8px;text-align:left;font-size:12px">
+              Before — {html_mod.escape(filename)}</th>
+            <th style="background:#e0e0e0;padding:4px 8px;text-align:left;font-size:12px">
+              After — {html_mod.escape(filename)}</th>
+          </tr>
+        </thead>
+        <tbody>{''.join(rows)}</tbody>
+      </table>
+    </div>"""
+
+    import streamlit.components.v1 as components
+    height = min(600, max(150, len(rows) * 20 + 60))
+    components.html(table_html, height=height, scrolling=True)
+
+
+def type_icon(issue_type: str) -> str:
+    icons = {
+        "security": "🔒", "syntax_error": "💥", "complexity": "🌀",
+        "dead_code": "👻", "style": "✏️", "duplicate": "📋",
+        "bug": "🐛", "runtime_error": "⚡",
+    }
+    return icons.get(issue_type, "⚠️")
 
 def load_agent(repo_path: str):
     try:
@@ -106,7 +173,7 @@ with st.sidebar:
     # Folder picker row
     pick_col, _ = st.columns([1, 3])
     with pick_col:
-        if st.button("📁 Browse", use_container_width=True):
+        if st.button("📁 Browse", width="stretch"):
             picked = pick_folder()
             if picked:
                 st.session_state.repo_input_box = picked   # same key as text_input
@@ -123,7 +190,7 @@ with st.sidebar:
 
     col1, col2 = st.columns(2)
     with col1:
-        if st.button("🔌 Connect", use_container_width=True):
+        if st.button("🔌 Connect", width="stretch"):
             if repo_input and Path(repo_input).exists():
                 with st.spinner("Connecting..."):
                     if load_agent(repo_input):
@@ -135,7 +202,7 @@ with st.sidebar:
                 st.error("Invalid path.")
 
     with col2:
-        if st.button("📂 Load", use_container_width=True, help="Load last scan without connecting"):
+        if st.button("📂 Load", width="stretch", help="Load last scan without connecting"):
             if repo_input and Path(repo_input).exists():
                 st.session_state.repo_path = repo_input
                 st.session_state.scan_results = load_last_scan(repo_input)
@@ -162,7 +229,7 @@ with st.sidebar:
     # Quick actions
     st.subheader("Quick Actions")
 
-    if st.button("🔍 Run Scan", use_container_width=True,
+    if st.button("🔍 Run Scan", width="stretch",
                   disabled=st.session_state.agent is None):
         with st.spinner("Scanning..."):
             try:
@@ -174,7 +241,78 @@ with st.sidebar:
             except Exception as e:
                 st.error(f"Scan failed: {e}")
 
-    if st.button("🗺️ Generate Plan", use_container_width=True,
+    st.divider()
+    st.subheader("Extra Scans")
+
+    if st.button("⚡ Profile Scan", width="stretch",
+                  disabled=st.session_state.agent is None,
+                  help="Run cProfile/node --prof to find slow functions"):
+        with st.spinner("Profiling... (runs your app for ~5s)"):
+            try:
+                prof_results = st.session_state.agent.profile_scan()
+                n = prof_results.get("total_issues", 0)
+                # Merge into scan results so they show in Static tab
+                if n and st.session_state.scan_results:
+                    st.session_state.scan_results["issues"] = (
+                        st.session_state.scan_results.get("issues", [])
+                        + prof_results.get("issues", [])
+                    )
+                    st.session_state.scan_results["total_issues"] = len(
+                        st.session_state.scan_results["issues"]
+                    )
+                log(f"Profile scan: {n} hotspot(s).")
+                st.success(f"Found {n} performance hotspot(s).") if n else st.success("No hotspots found.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Profile scan failed: {e}")
+
+    if st.button("📝 Doc Scan & Write", width="stretch",
+                  disabled=st.session_state.agent is None,
+                  help="Find undocumented functions and auto-generate docstrings"):
+        with st.spinner("Scanning for missing docs..."):
+            try:
+                doc_results = st.session_state.agent.doc_scan()
+                n = doc_results.get("total_issues", 0)
+                if n and st.session_state.scan_results:
+                    st.session_state.scan_results["issues"] = (
+                        st.session_state.scan_results.get("issues", [])
+                        + doc_results.get("issues", [])
+                    )
+                    st.session_state.scan_results["total_issues"] = len(
+                        st.session_state.scan_results["issues"]
+                    )
+                log(f"Doc scan: {n} undocumented function(s).")
+                st.success(f"Found {n} undocumented function(s).") if n else st.success("All functions documented!")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Doc scan failed: {e}")
+
+    st.divider()
+    st.subheader("Runtime Testing")
+    runtime_cmd = st.text_input(
+        "Run command (optional)",
+        placeholder="e.g. python app.py  or  uvicorn main:app",
+        help="Leave blank to auto-detect framework and run command.",
+        key="runtime_run_command",
+    )
+    if st.button("🚀 Runtime Scan", width="stretch",
+                  disabled=st.session_state.agent is None,
+                  help="Run the project and catch runtime errors"):
+        with st.spinner("Starting project and testing routes..."):
+            try:
+                rt_results = st.session_state.agent.runtime_scan(run_command=runtime_cmd or "")
+                st.session_state.runtime_scan_results = rt_results
+                n = rt_results.get("total_issues", 0)
+                log(f"Runtime scan complete: {n} runtime issue(s) found.")
+                if n:
+                    st.warning(f"Found {n} runtime issue(s)!")
+                else:
+                    st.success("No runtime errors detected.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Runtime scan failed: {e}")
+
+    if st.button("🗺️ Generate Plan", width="stretch",
                   disabled=(st.session_state.agent is None or
                              st.session_state.scan_results is None)):
         with st.spinner("Planning..."):
@@ -191,75 +329,189 @@ with st.sidebar:
 
     # Auto-Fix All
     st.subheader("Auto Mode")
+
+    st.session_state.confidence_threshold = st.slider(
+        "Auto-apply confidence threshold",
+        min_value=0.5, max_value=1.0,
+        value=st.session_state.confidence_threshold,
+        step=0.05,
+        help="Fixes with reviewer confidence ≥ this value are applied automatically. Lower = more automation, higher = more caution.",
+    )
+
+    st.session_state.max_auto_fix = st.number_input(
+        "Max issues to fix per run",
+        min_value=1, max_value=50,
+        value=st.session_state.max_auto_fix,
+        step=1,
+        help="Caps how many issues are sent to the LLM in one auto-fix run. Keep low (≤5) to avoid API rate limits.",
+    )
+
     plan_obj = st.session_state.plan
     n_actionable = len(plan_obj.actionable()) if plan_obj else 0
+    rt_issues = (st.session_state.runtime_scan_results or {}).get("issues", [])
+    n_runtime = len(rt_issues)
+
+    def _run_auto_fix(issues: list, scan_id: str, progress_key: str):
+        """
+        Parallel auto-fix loop.
+        - Fixes for different files run concurrently (ThreadPoolExecutor).
+        - Fixes for the same file are serialised to avoid write conflicts.
+        - Fixes with confidence >= threshold are auto-applied; others wait for approval.
+        """
+        import threading
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from agents.coder import QuotaExhaustedException
+
+        threshold = st.session_state.confidence_threshold
+        cap = int(st.session_state.max_auto_fix)
+        issues = issues[:cap]  # hard cap — never send more than max_auto_fix to the LLM
+        agent = st.session_state.agent
+
+        st.session_state.auto_fix_progress = []
+        progress_bar = st.progress(0, text="Starting parallel auto-fix...")
+        results_lock = threading.Lock()
+        file_locks: dict[str, threading.Lock] = {}
+        file_locks_lock = threading.Lock()
+        progress_results: list[dict] = []
+        quota_exhausted_flag = threading.Event()
+        total = len(issues)
+
+        def get_file_lock(filepath: str) -> threading.Lock:
+            with file_locks_lock:
+                if filepath not in file_locks:
+                    file_locks[filepath] = threading.Lock()
+                return file_locks[filepath]
+
+        def fix_one(item) -> dict:
+            if quota_exhausted_flag.is_set():
+                issue = item if isinstance(item, dict) else item.__dict__
+                label = f"{issue.get('file')}:{issue.get('line')} [{issue.get('issue_type')}]"
+                return {"label": label, "status": "skipped", "explanation": "quota exhausted"}
+
+            issue = item if isinstance(item, dict) else item.__dict__
+            label = f"{issue.get('file')}:{issue.get('line')} [{issue.get('issue_type')}]"
+            filepath = issue.get("file", "")
+
+            # Serialise writes to the same file
+            with get_file_lock(filepath):
+                try:
+                    fix_result = agent.fix_issue(issue, scan_id)
+                    status = fix_result.get("status")
+                    confidence = fix_result.get("confidence", 0.0)
+
+                    if status == "ready_for_approval":
+                        if confidence >= threshold:
+                            success = agent.apply_fix(
+                                fix_branch=fix_result.get("fix_branch"),
+                                fix_id=fix_result.get("fix_id", 0),
+                                issue_id=issue.get("id", 0),
+                            )
+                            return {"label": label,
+                                    "status": "applied" if success else "merge_failed",
+                                    "explanation": fix_result.get("explanation", ""),
+                                    "confidence": confidence,
+                                    "auto_applied": True}
+                        else:
+                            # Below threshold — leave for manual review
+                            return {"label": label, "status": "pending_review",
+                                    "explanation": fix_result.get("explanation", ""),
+                                    "confidence": confidence,
+                                    "fix_result": fix_result, "auto_applied": False}
+                    else:
+                        err = fix_result.get("error", "")
+                        if "QuotaExhausted" in err or ("Both Gemini" in err and "Groq" in err):
+                            quota_exhausted_flag.set()
+                            return {"label": label, "status": "quota_exhausted", "explanation": err}
+                        return {"label": label, "status": status,
+                                "explanation": err, "confidence": confidence}
+
+                except QuotaExhaustedException as e:
+                    quota_exhausted_flag.set()
+                    return {"label": label, "status": "quota_exhausted", "explanation": str(e)}
+                except Exception as e:
+                    return {"label": label, "status": "error", "explanation": str(e)}
+
+        completed = 0
+        # Use up to 4 workers — enough parallelism without hammering the API
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = {executor.submit(fix_one, item): item for item in issues}
+            for future in as_completed(futures):
+                entry = future.result()
+                completed += 1
+                with results_lock:
+                    progress_results.append(entry)
+                progress_bar.progress(
+                    completed / total,
+                    text=f"[{completed}/{total}] {entry['label']} → {entry['status']}"
+                )
+                log(f"Auto-fix {entry['status']}: {entry['label']}")
+
+        st.session_state.auto_fix_progress = progress_results
+        if quota_exhausted_flag.is_set():
+            progress_bar.progress(1.0, text="⚠️ Stopped — API quotas exhausted.")
+            st.warning("Both Gemini and Groq daily quotas exhausted. Remaining issues skipped.")
+        else:
+            n_applied = sum(1 for e in progress_results if e["status"] == "applied")
+            n_review  = sum(1 for e in progress_results if e["status"] == "pending_review")
+            progress_bar.progress(1.0, text=f"Done — {n_applied} applied, {n_review} awaiting review.")
+        st.rerun()
 
     if st.button(
-        f"⚡ Auto-Fix All ({n_actionable} issues)",
-        use_container_width=True,
+        f"⚡ Auto-Fix All ({n_actionable} static issues)",
+        width="stretch",
         disabled=(st.session_state.agent is None or plan_obj is None or n_actionable == 0),
         type="primary",
     ):
         scan_id = (st.session_state.scan_results or {}).get("scan_id", "manual")
-        items = plan_obj.actionable()
-        st.session_state.auto_fix_progress = []
-        progress_bar = st.progress(0, text="Starting auto-fix...")
+        cap = int(st.session_state.max_auto_fix)
+        items = [i if isinstance(i, dict) else i.__dict__ for i in plan_obj.actionable()][:cap]
+        if len(plan_obj.actionable()) > cap:
+            st.info(f"Capped at {cap} issues (of {len(plan_obj.actionable())} total). Raise 'Max issues' to fix more.")
+        _run_auto_fix(items, scan_id, "static")
 
-        from agents.coder import QuotaExhaustedException
-        quota_exhausted = False
-
-        for idx, item in enumerate(items):
-            if quota_exhausted:
-                break
-
-            issue = item if isinstance(item, dict) else item.__dict__
-            label = f"{issue.get('file')}:{issue.get('line')} [{issue.get('issue_type')}]"
-            progress_bar.progress(idx / len(items), text=f"Fixing {label}...")
-
-            try:
-                fix_result = st.session_state.agent.fix_issue(issue, scan_id)
-                status = fix_result.get("status")
-
-                if status == "ready_for_approval":
-                    success = st.session_state.agent.apply_fix(
-                        fix_branch=fix_result.get("fix_branch"),
-                        fix_id=fix_result.get("fix_id", 0),
-                        issue_id=issue.get("id", 0),
-                    )
-                    entry = {"label": label, "status": "applied" if success else "merge_failed",
-                             "explanation": fix_result.get("explanation", "")}
-                else:
-                    # Check if the failure was due to quota exhaustion
-                    err = fix_result.get("error", "")
-                    if "QuotaExhausted" in err or ("Both Gemini" in err and "Groq" in err):
-                        quota_exhausted = True
-                        entry = {"label": label, "status": "quota_exhausted", "explanation": err}
-                    else:
-                        entry = {"label": label, "status": status, "explanation": err}
-
-            except QuotaExhaustedException as e:
-                quota_exhausted = True
-                entry = {"label": label, "status": "quota_exhausted", "explanation": str(e)}
-            except Exception as e:
-                entry = {"label": label, "status": "error", "explanation": str(e)}
-
-            st.session_state.auto_fix_progress.append(entry)
-            log(f"Auto-fix {entry['status']}: {label}")
-
-        if quota_exhausted:
-            progress_bar.progress(1.0, text="⚠️ Stopped — API quotas exhausted. Try again tomorrow.")
-            st.warning("Both Gemini and Groq daily quotas are exhausted. Remaining issues skipped.")
-        else:
-            progress_bar.progress(1.0, text="Auto-fix complete!")
-        st.rerun()
+    if st.button(
+        f"🚀 Auto-Fix Runtime ({n_runtime} issues)",
+        width="stretch",
+        disabled=(st.session_state.agent is None or n_runtime == 0),
+        type="primary",
+    ):
+        scan_id = (st.session_state.runtime_scan_results or {}).get("scan_id", "runtime")
+        cap = int(st.session_state.max_auto_fix)
+        capped_rt = rt_issues[:cap]
+        if len(rt_issues) > cap:
+            st.info(f"Capped at {cap} issues (of {len(rt_issues)} total). Raise 'Max issues' to fix more.")
+        _run_auto_fix(capped_rt, scan_id, "runtime")
 
     # Show auto-fix results
     if st.session_state.auto_fix_progress:
         st.divider()
-        for entry in st.session_state.auto_fix_progress:
+        for idx, entry in enumerate(st.session_state.auto_fix_progress):
             icon = {"applied": "✅", "tests_failed": "❌", "failed": "❌",
-                    "merge_failed": "⚠️", "error": "💥", "quota_exhausted": "🚫"}.get(entry["status"], "⚪")
-            st.caption(f"{icon} {entry['label']} — {entry['status']}")
+                    "merge_failed": "⚠️", "pending_review": "🔍",
+                    "error": "💥", "quota_exhausted": "🚫"}.get(entry["status"], "⚪")
+            conf = entry.get("confidence", 0.0)
+            st.caption(f"{icon} **{entry['label']}** — {entry['status']} (conf: {conf:.2f})")
+            if entry["status"] == "pending_review" and entry.get("fix_result"):
+                fr = entry["fix_result"]
+                pr_col1, pr_col2 = st.columns(2)
+                with pr_col1:
+                    if st.button("✅ Apply", key=f"pr_apply_{idx}", width="stretch", type="primary"):
+                        success = st.session_state.agent.apply_fix(
+                            fix_branch=fr.get("fix_branch"),
+                            fix_id=fr.get("fix_id", 0),
+                            issue_id=fr.get("issue", {}).get("id", 0),
+                        )
+                        entry["status"] = "applied" if success else "merge_failed"
+                        st.rerun()
+                with pr_col2:
+                    if st.button("❌ Reject", key=f"pr_reject_{idx}", width="stretch"):
+                        st.session_state.agent.reject_fix(
+                            fix_id=fr.get("fix_id", 0),
+                            fix_branch=fr.get("fix_branch", ""),
+                            issue=fr.get("issue", {}),
+                        )
+                        entry["status"] = "rejected"
+                        st.rerun()
 
     st.divider()
 
@@ -272,12 +524,13 @@ with st.sidebar:
 
 # ── Main area ─────────────────────────────────────────────────────────────────
 
-tab_scan, tab_plan, tab_fix, tab_history, tab_stats = st.tabs([
-    "🔍 Scan Results",
-    "🗺️ Fix Plan",
-    "🔧 Fix Console",
+tab_scan, tab_runtime, tab_plan, tab_fix, tab_history, tab_stats = st.tabs([
+    "🔍 Scan",
+    "🚀 Runtime",
+    "🗺️ Plan",
+    "🔧 Fix",
     "📋 History",
-    "📊 Stats",
+    "📊 Stats & Schedule",
 ])
 
 
@@ -333,9 +586,10 @@ with tab_scan:
 
         # Issue list
         for i, issue in enumerate(filtered):
+            itype = issue.get('issue_type', '')
             with st.expander(
                 f"{severity_badge(issue.get('severity', 'low'))} "
-                f"[{issue.get('issue_type', '').upper()}] "
+                f"{type_icon(itype)} [{itype.upper()}] "
                 f"{issue.get('file', '')}:{issue.get('line', '')} — "
                 f"{issue.get('description', '')[:60]}"
             ):
@@ -356,7 +610,74 @@ with tab_scan:
                         st.rerun()
 
 
-# ── Tab 2: Fix Plan ───────────────────────────────────────────────────────────
+# ── Tab 2: Runtime Scan ───────────────────────────────────────────────────────
+
+with tab_runtime:
+    st.header("Runtime Scan Results")
+
+    rt = st.session_state.runtime_scan_results
+
+    # Load from disk if not in session
+    if not rt and st.session_state.repo_path:
+        rt_file = Path(st.session_state.repo_path) / "data" / "last_runtime_scan.json"
+        if rt_file.exists():
+            rt = json.loads(rt_file.read_text())
+            st.caption("Showing last saved runtime scan.")
+
+    if not rt:
+        st.info("No runtime scan yet. Click **🚀 Runtime Scan** in the sidebar.")
+    else:
+        issues = rt.get("issues", [])
+
+        # Summary row
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Runtime Issues", rt.get("total_issues", 0))
+        col2.metric("Framework", rt.get("framework", "unknown"))
+        col3.metric("Routes Tested", len(rt.get("routes_tested", [])))
+        col4.metric("Server Started", "✅" if rt.get("server_started") else "❌")
+
+        st.caption(f"Scan ID: {rt.get('scan_id')} | "
+                   f"Command: `{rt.get('run_command', 'N/A')}`")
+
+        if rt.get("errors"):
+            st.warning("Scan errors: " + " | ".join(rt["errors"]))
+
+        if rt.get("routes_tested"):
+            with st.expander("Routes tested"):
+                for r in rt["routes_tested"]:
+                    st.caption(f"• {r}")
+
+        st.divider()
+
+        if not issues:
+            st.success("✅ No runtime errors detected — project ran cleanly.")
+        else:
+            st.subheader(f"{len(issues)} Runtime Issue(s)")
+            for i, issue in enumerate(issues):
+                extra = issue.get("extra", {})
+                error_class = extra.get("error_class", issue.get("issue_type", "error"))
+                with st.expander(
+                    f"🔴 [{error_class}] "
+                    f"{issue.get('file', 'unknown')}:{issue.get('line', '?')} — "
+                    f"{issue.get('description', '')[:70]}"
+                ):
+                    col1, col2 = st.columns([3, 1])
+                    with col1:
+                        st.write(f"**File:** `{issue.get('file')}`")
+                        st.write(f"**Line:** {issue.get('line')}")
+                        st.write(f"**Error:** {issue.get('description')}")
+                        if extra.get("traceback"):
+                            st.code(extra["traceback"], language="text")
+                    with col2:
+                        if st.button("Fix this →",
+                                     key=f"rt_fix_{i}",
+                                     disabled=st.session_state.agent is None):
+                            st.session_state.active_fix = issue
+                            log(f"Runtime fix queued: {issue.get('file')}:{issue.get('line')}")
+                            st.rerun()
+
+
+# ── Tab 3: Fix Plan ───────────────────────────────────────────────────────────
 
 with tab_plan:
     st.header("Fix Plan")
@@ -444,7 +765,7 @@ with tab_fix:
             st.write(f"**Line:** {issue.get('line')}")
             st.write(f"**Description:** {issue.get('description')}")
         with col2:
-            if st.button("❌ Clear", use_container_width=True):
+            if st.button("❌ Clear", width="stretch"):
                 st.session_state.active_fix = None
                 st.rerun()
 
@@ -455,7 +776,7 @@ with tab_fix:
         st.warning("⚠️ The agent will generate a fix for this issue. "
                    "No code will be changed yet.")
 
-        if st.button("✅ Generate Fix", use_container_width=True,
+        if st.button("✅ Generate Fix", width="stretch",
                       disabled=st.session_state.agent is None,
                       type="primary"):
             with st.spinner("Running Coder → Reviewer loop... this may take a minute."):
@@ -487,10 +808,31 @@ with tab_fix:
                 st.write(f"**Branch:** `{fix.get('fix_branch')}`")
                 st.write(f"**Explanation:** {fix.get('explanation')}")
 
-                # Show diff
+                # Show diff — visual side-by-side
                 if fix.get("diff"):
                     st.subheader("Diff")
-                    st.code(fix.get("diff"), language="diff")
+                    _render_diff(fix.get("diff", ""),
+                                 fix.get("issue", {}).get("file", ""))
+
+                # Show rename propagation info
+                renames = fix.get("renames", [])
+                if renames:
+                    rename_str = ", ".join(f"`{r['old']}` → `{r['new']}`" for r in renames)
+                    updated = fix.get("rename_files_updated", [])
+                    st.info(
+                        f"🔁 **Rename propagated** — {rename_str}  \n"
+                        f"Updated **{fix.get('rename_replacements', 0)}** reference(s) "
+                        f"across **{len(updated)}** file(s): "
+                        + (", ".join(f"`{f}`" for f in updated) if updated else "none")
+                    )
+
+                # Show cross-file diffs
+                cross = fix.get("cross_file_diffs", [])
+                if cross:
+                    with st.expander(f"🔗 Cross-file changes ({len(cross)} file(s))"):
+                        for cf in cross:
+                            st.caption(cf["file"])
+                            _render_diff(cf["diff"], cf["file"])
 
                 # Show test result
                 test_res = fix.get("test_result", {})
@@ -509,7 +851,7 @@ with tab_fix:
 
                 col1, col2 = st.columns(2)
                 with col1:
-                    if st.button("✅ Apply Fix", use_container_width=True, type="primary"):
+                    if st.button("✅ Apply Fix", width="stretch", type="primary"):
                         with st.spinner("Merging..."):
                             success = st.session_state.agent.apply_fix(
                                 fix_branch=fix.get("fix_branch"),
@@ -533,7 +875,7 @@ with tab_fix:
 
                 with col2:
                     reject_reason = st.text_input("Rejection reason (optional)")
-                    if st.button("❌ Reject Fix", use_container_width=True):
+                    if st.button("❌ Reject Fix", width="stretch"):
                         st.session_state.agent.reject_fix(
                             issue=issue,
                             fix_branch=fix.get("fix_branch"),
@@ -556,19 +898,82 @@ with tab_fix:
 # ── Tab 4: History ────────────────────────────────────────────────────────────
 
 with tab_history:
-    st.header("Fix History")
+    st.header("History")
 
     if st.session_state.agent:
         from memory.sqlite import SQLiteMemory
         mem = SQLiteMemory()
         stats = mem.get_stats()
         rejections = mem.get_rejections()
+        all_scans = mem.get_all_scans()
 
         col1, col2, col3 = st.columns(3)
-        col1.metric("Total Fixed", stats.get("fixed", 0))
-        col2.metric("Total Rejected", stats.get("rejected", 0))
-        col3.metric("Total Scans", stats.get("total_scans", 0))
+        col1.metric("Total Scans", stats.get("total_scans", 0))
+        col2.metric("Total Fixed", stats.get("fixed", 0))
+        col3.metric("Total Rejected", stats.get("rejected", 0))
 
+        # ── Past scans ────────────────────────────────────────────
+        if all_scans:
+            st.divider()
+            st.subheader("Scan History")
+            for scan in all_scans:
+                status_icon = "✅" if scan.get("status") == "done" else "🔄"
+                with st.expander(
+                    f"{status_icon} Scan `{scan['id']}` — "
+                    f"{scan.get('total_issues', 0)} issues — "
+                    f"{scan.get('started_at', '')[:16]}"
+                ):
+                    st.write(f"**Repo:** `{scan.get('repo_path', '')}`")
+                    st.write(f"**Started:** {scan.get('started_at', '')}")
+                    st.write(f"**Finished:** {scan.get('finished_at', 'N/A')}")
+                    st.write(f"**Issues found:** {scan.get('total_issues', 0)}")
+                    if st.button("Load issues from this scan",
+                                 key=f"load_scan_{scan['id']}",
+                                 disabled=st.session_state.agent is None):
+                        scan_issues = mem.get_issues_for_scan(scan["id"])
+                        st.session_state.scan_results = {
+                            "scan_id": scan["id"],
+                            "total_issues": len(scan_issues),
+                            "issues": scan_issues,
+                            "started_at": scan.get("started_at"),
+                            "finished_at": scan.get("finished_at"),
+                        }
+                        log(f"Loaded {len(scan_issues)} issues from scan {scan['id']}")
+                        st.rerun()
+
+        # ── Applied fixes (with rollback) ────────────────────────
+        applied_fixes = mem.get_applied_fixes(limit=20)
+        if applied_fixes:
+            st.divider()
+            st.subheader("Applied Fixes")
+            st.caption("Click 'Rollback' to restore the original code for any applied fix.")
+            for fx in applied_fixes:
+                fx_id = fx.get("id")
+                with st.expander(
+                    f"✅ Fix #{fx_id} — `{fx.get('file', '')}` — "
+                    f"{fx.get('fix_description', '')[:50]} — "
+                    f"{fx.get('created_at', '')[:16]}"
+                ):
+                    col_a, col_b = st.columns([3, 1])
+                    with col_a:
+                        st.write(f"**File:** `{fx.get('file')}`")
+                        st.write(f"**Description:** {fx.get('fix_description', '')}")
+                        st.write(f"**Test result:** {fx.get('test_result', 'N/A')}")
+                        st.write(f"**Applied at:** {fx.get('created_at', '')}")
+                    with col_b:
+                        if st.button("↩️ Rollback", key=f"rollback_{fx_id}",
+                                     disabled=st.session_state.agent is None,
+                                     width="stretch"):
+                            with st.spinner("Rolling back..."):
+                                success = st.session_state.agent.rollback_fix(fx_id)
+                                if success:
+                                    st.success(f"Fix #{fx_id} rolled back.")
+                                    log(f"Rolled back fix #{fx_id}: {fx.get('file')}")
+                                    st.rerun()
+                                else:
+                                    st.error("Rollback failed.")
+
+        # ── Rejection memory ──────────────────────────────────────
         if rejections:
             st.divider()
             st.subheader("Rejection Memory")
@@ -578,6 +983,7 @@ with tab_history:
                          f"{r.get('description', '')[:60]} "
                          f"*(reason: {r.get('reason', 'none')})*")
 
+    # ── This session ──────────────────────────────────────────────
     if st.session_state.fix_history:
         st.divider()
         st.subheader("This Session")
@@ -592,38 +998,249 @@ with tab_history:
             st.info("No fixes applied this session yet.")
 
 
-# ── Tab 5: Stats ──────────────────────────────────────────────────────────────
+# ── Tab 5: Stats & Schedule ───────────────────────────────────────────────────
 
 with tab_stats:
-    st.header("Stats")
+    st.header("Stats & Schedule")
 
     if st.session_state.agent:
         stats = st.session_state.agent.stats()
 
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric("Total Scans", stats.get("total_scans", 0))
-            st.metric("Total Issues Found", stats.get("total_issues", 0))
-            st.metric("Open Issues", stats.get("open", 0))
-        with col2:
-            st.metric("Fixed", stats.get("fixed", 0))
-            st.metric("Rejected", stats.get("rejected", 0))
-            st.metric("Failed", stats.get("failed", 0))
+        # ── Stats ─────────────────────────────────────────────────
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Total Scans", stats.get("total_scans", 0))
+        col2.metric("Fixed", stats.get("fixed", 0))
+        col3.metric("Rejected", stats.get("rejected", 0))
+        col4.metric("Open Issues", stats.get("open", 0))
 
-        if st.session_state.scan_results:
+        # ── Trends dashboard ──────────────────────────────────────
+        from memory.sqlite import SQLiteMemory as _SQLiteMem
+        _mem = _SQLiteMem()
+        trends = _mem.get_scan_trends(limit=30)
+
+        if len(trends) >= 2:
+            import pandas as pd
+            st.divider()
+            st.subheader("Trends Over Time")
+
+            df = pd.DataFrame(trends)
+            df = df.set_index("started_at")
+
+            col_t1, col_t2 = st.columns(2)
+            with col_t1:
+                st.caption("Total issues per scan")
+                st.line_chart(df[["total_issues"]], width="stretch", height=180)
+            with col_t2:
+                st.caption("Fixes applied per scan")
+                st.bar_chart(df[["fixed"]], width="stretch", height=180)
+
+            st.caption("Severity breakdown per scan")
+            st.area_chart(df[["high", "medium", "low"]], width="stretch", height=180)
+
+            if df[["security", "duplicate", "performance", "missing_docs"]].sum().sum() > 0:
+                st.caption("Issue type breakdown per scan")
+                st.bar_chart(
+                    df[["security", "duplicate", "performance", "missing_docs"]],
+                    width="stretch", height=180,
+                )
+
+            # Top 5 most problematic files across all scans
+            st.divider()
+            st.subheader("Most Problematic Files (all scans)")
+            file_rows = _mem.conn.execute(
+                "SELECT file, COUNT(*) c FROM issues GROUP BY file ORDER BY c DESC LIMIT 10"
+            ).fetchall()
+            if file_rows:
+                file_df = pd.DataFrame([dict(r) for r in file_rows])
+                file_df = file_df.set_index("file")
+                st.bar_chart(file_df, width="stretch", height=220)
+
+        elif st.session_state.scan_results:
             results = st.session_state.scan_results
             issues = results.get("issues", [])
             if issues:
                 st.divider()
-                st.subheader("Issue Breakdown")
-
+                st.subheader("Current Scan Breakdown")
                 type_counts = {}
                 for i in issues:
                     t = i.get("issue_type", "unknown")
                     type_counts[t] = type_counts.get(t, 0) + 1
-
                 for t, count in sorted(type_counts.items(), key=lambda x: -x[1]):
                     st.progress(count / len(issues), text=f"{t}: {count}")
+
+        # ── Evaluation Metrics ────────────────────────────────────
+        st.divider()
+        st.subheader("📊 Evaluation Metrics")
+        eval_data = _mem.get_evaluation_summary()
+        if eval_data.get("total", 0) > 0:
+            import pandas as pd
+            e1, e2, e3, e4 = st.columns(4)
+            e1.metric("Total Fixes Attempted", eval_data["total"])
+            e2.metric("Fix Success Rate", f"{eval_data['fix_success_rate']*100:.1f}%")
+            e3.metric("False Positive Rate", f"{eval_data['false_positive_rate']*100:.1f}%")
+            e4.metric("Avg Confidence", f"{eval_data['avg_confidence']:.2f}")
+
+            col_e1, col_e2 = st.columns(2)
+            with col_e1:
+                st.caption("Success rate by issue type")
+                type_rows = eval_data.get("by_issue_type", [])
+                if type_rows:
+                    tdf = pd.DataFrame(type_rows)
+                    tdf["success_rate"] = (tdf["applied"] / tdf["total"].replace(0, 1)).round(2)
+                    tdf = tdf.set_index("issue_type")[["success_rate"]]
+                    st.bar_chart(tdf, height=200)
+
+            with col_e2:
+                st.caption("Confidence calibration (predicted vs actual)")
+                cal = eval_data.get("calibration", [])
+                if cal:
+                    cdf = pd.DataFrame(cal)
+                    cdf["actual_rate"] = (cdf["applied"] / cdf["total"].replace(0, 1)).round(2)
+                    cdf = cdf.set_index("bucket")[["actual_rate"]]
+                    st.line_chart(cdf, height=200)
+
+            # Recent outcomes table
+            recent = _mem.get_recent_outcomes(limit=10)
+            if recent:
+                st.caption("Recent fix outcomes")
+                rdf = pd.DataFrame(recent)[["recorded_at", "file", "issue_type", "predicted_conf", "reviewer_iters", "outcome", "false_positive"]]
+                rdf.columns = ["Date", "File", "Type", "Conf", "Iters", "Outcome", "FP"]
+                st.dataframe(rdf, use_container_width=True, hide_index=True)
+        else:
+            st.info("No fix outcomes recorded yet. Run Auto-Fix to start collecting metrics.")
+
+        # ── Schedule ──────────────────────────────────────────────
+        st.divider()
+        st.subheader("Scheduled Scans")
+
+        sched_status = st.session_state.agent.scheduler.status()
+        if sched_status["running"] and sched_status["jobs"]:
+            for job in sched_status["jobs"]:
+                st.success(f"🕐 **{job['name']}** — next run: {job['next_run']}")
+        else:
+            st.info("No scheduled scans running.")
+
+        col1, col2 = st.columns(2)
+        with col1:
+            scan_hour = st.number_input("Daily scan hour (0–23)", min_value=0, max_value=23,
+                                         value=2, step=1)
+            if st.button("📅 Start Daily Scan", width="stretch"):
+                st.session_state.agent.scheduler.start_daily(hour=scan_hour)
+                st.success(f"Daily scan scheduled at {scan_hour:02d}:00")
+                st.rerun()
+        with col2:
+            interval_min = st.number_input("Interval scan (minutes)", min_value=5, max_value=1440,
+                                            value=60, step=5)
+            if st.button("⏱️ Start Interval Scan", width="stretch"):
+                st.session_state.agent.scheduler.start_interval(minutes=interval_min)
+                st.success(f"Interval scan every {interval_min} min started.")
+                st.rerun()
+
+        if sched_status["running"]:
+            if st.button("⏹️ Stop Scheduler", width="stretch"):
+                st.session_state.agent.scheduler.stop()
+                st.warning("Scheduler stopped.")
+                st.rerun()
+
+        # ── Branch Manager ────────────────────────────────────────
+        st.divider()
+        st.subheader("🌿 Branch Manager")
+        st.caption("View and clean up agent-fix branches created by auto-fix runs.")
+        try:
+            git_mgr = st.session_state.agent.git
+            all_branches = git_mgr.list_branches()
+            fix_branches = sorted([b for b in all_branches if b.startswith("agent-fix-")], reverse=True)
+            current = git_mgr.current_branch()
+            if fix_branches:
+                st.write(f"**{len(fix_branches)} agent-fix branch(es)** — current: `{current}`")
+                for br in fix_branches:
+                    bcol1, bcol2 = st.columns([4, 1])
+                    bcol1.code(br, language=None)
+                    with bcol2:
+                        if st.button("🗑️ Delete", key=f"delbr_{br}", width="stretch",
+                                     disabled=(br == current)):
+                            git_mgr.delete_branch(br, force=True)
+                            st.success(f"Deleted `{br}`")
+                            st.rerun()
+                if st.button("🧹 Delete All Fix Branches", width="stretch", type="secondary"):
+                    for br in fix_branches:
+                        if br != current:
+                            git_mgr.delete_branch(br, force=True)
+                    st.success(f"Deleted {len([b for b in fix_branches if b != current])} branch(es).")
+                    st.rerun()
+            else:
+                st.info("No agent-fix branches found.")
+        except Exception as e:
+            st.error(f"Branch manager error: {e}")
+
+        # ── Benchmark ─────────────────────────────────────────────
+        st.divider()
+        st.subheader("🧪 Benchmark Suite")
+        st.caption("Run the built-in benchmark cases to measure fix accuracy, confidence, and speed.")
+        if st.button("▶️ Run Benchmark", width="stretch", type="secondary"):
+            with st.spinner("Running benchmark cases (this calls the LLM — may take 2-3 min)..."):
+                try:
+                    import sys as _sys
+                    _sys.path.insert(0, str(Path(__file__).parent.parent))
+                    from benchmarks.runner import main as _run_bench
+                    bench_data = _run_bench()
+                    if bench_data:
+                        b1, b2, b3, b4 = st.columns(4)
+                        b1.metric("Total Cases", bench_data["total"])
+                        b2.metric("Accuracy", f"{bench_data['accuracy']*100:.1f}%")
+                        b3.metric("Avg Confidence", f"{bench_data['avg_confidence']:.2f}")
+                        b4.metric("Avg Review Iters", f"{bench_data['avg_reviewer_iters']:.1f}")
+                        st.dataframe(
+                            [{
+                                "Case": c["name"],
+                                "Type": c["issue_type"],
+                                "Result": c["status"],
+                                "Conf": f"{c['confidence']:.2f}",
+                                "Iters": c["reviewer_iters"],
+                                "Time": f"{c['elapsed']:.1f}s",
+                            } for c in bench_data["cases"]],
+                            use_container_width=True, hide_index=True,
+                        )
+                        report_files = sorted(Path("benchmarks/results").glob("*.html"), reverse=True)
+                        if report_files:
+                            html_content = report_files[0].read_text()
+                            st.download_button(
+                                "⬇️ Download Benchmark Report",
+                                data=html_content,
+                                file_name=report_files[0].name,
+                                mime="text/html",
+                                width="stretch",
+                            )
+                except Exception as e:
+                    st.error(f"Benchmark failed: {e}")
+
+        # ── Export report ─────────────────────────────────────────
+        st.divider()
+        st.subheader("Export Report")
+        st.caption("Generate a self-contained HTML report of all findings and fixes.")
+        if st.button("📄 Export HTML Report", width="stretch", type="primary"):
+            try:
+                from core.reporter import generate_html_report, save_report
+                html = generate_html_report(
+                    repo_path=st.session_state.repo_path,
+                    scan_results=st.session_state.scan_results or {},
+                    plan=st.session_state.plan,
+                    fix_history=st.session_state.fix_history,
+                    runtime_results=st.session_state.runtime_scan_results,
+                    stats=st.session_state.agent.stats(),
+                )
+                report_path = save_report(st.session_state.repo_path, html)
+                st.success(f"Report saved: `{report_path}`")
+                st.download_button(
+                    label="⬇️ Download Report",
+                    data=html,
+                    file_name=f"codebase_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html",
+                    mime="text/html",
+                    width="stretch",
+                )
+                log(f"Report exported to {report_path}")
+            except Exception as e:
+                st.error(f"Report generation failed: {e}")
 
     else:
         st.info("Connect to a repository to view stats.")

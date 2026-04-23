@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import networkx as nx
+from tree_sitter_languages import get_parser
 
 
 # ── Data model ────────────────────────────────────────────────────────────────
@@ -17,6 +18,49 @@ class FileNode:
     imports: list[str] = field(default_factory=list)
 
 
+# ── Extension → language map ──────────────────────────────────────────────────
+
+_EXT_TO_LANG = {
+    ".py":   "python",
+    ".js":   "javascript",
+    ".mjs":  "javascript",
+    ".jsx":  "javascript",
+    ".ts":   "typescript",
+    ".tsx":  "typescript",
+    ".java": "java",
+    ".cpp":  "cpp",
+    ".cxx":  "cpp",
+    ".cc":   "cpp",
+    ".php":  "php",
+    ".go":   "go",
+    ".rs":   "rust",
+}
+
+# tree-sitter node types that define a named function / method per language
+_FN_TYPES = {
+    "python":     ["function_definition"],
+    "javascript": ["function_declaration", "method_definition", "arrow_function", "function_expression"],
+    "typescript": ["function_declaration", "method_definition", "arrow_function", "function_expression"],
+    "java":       ["method_declaration", "constructor_declaration"],
+    "cpp":        ["function_definition"],
+    "php":        ["function_definition", "method_declaration"],
+    "go":         ["function_declaration", "method_declaration"],
+    "rust":       ["function_item"],
+}
+
+# tree-sitter node types that represent imports per language
+_IMPORT_TYPES = {
+    "python":     ["import_statement", "import_from_statement"],
+    "javascript": ["import_statement", "call_expression"],   # require() also
+    "typescript": ["import_statement"],
+    "java":       ["import_declaration"],
+    "cpp":        ["preproc_include"],
+    "php":        ["namespace_use_declaration", "require_expression", "include_expression"],
+    "go":         ["import_declaration", "import_spec"],
+    "rust":       ["use_declaration"],
+}
+
+
 # ── Dependency Graph ──────────────────────────────────────────────────────────
 
 class DependencyGraph:
@@ -25,7 +69,7 @@ class DependencyGraph:
         self.graph = nx.DiGraph()
         self._file_nodes: dict[str, FileNode] = {}
 
-    # ── AST parsing for Python ────────────────────────────────────────────────
+    # ── Python parsing (AST — more reliable for imports) ─────────────────────
 
     def _parse_python_file(self, filepath: Path) -> FileNode:
         node = FileNode(
@@ -35,47 +79,84 @@ class DependencyGraph:
         try:
             source = filepath.read_text(encoding="utf-8", errors="ignore")
             tree = ast.parse(source)
-
             for item in ast.walk(tree):
-                # Collect function/method names
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     node.functions.append(item.name)
-
-                # Collect imports
                 elif isinstance(item, ast.Import):
                     for alias in item.names:
                         node.imports.append(alias.name)
-
                 elif isinstance(item, ast.ImportFrom):
                     if item.module:
                         node.imports.append(item.module)
-
         except Exception as e:
-            print(f"[Graph] Parse error on {filepath}: {e}")
+            print(f"[Graph] Python parse error on {filepath}: {e}")
+        return node
+
+    # ── Generic tree-sitter parsing ───────────────────────────────────────────
+
+    def _parse_ts_file(self, filepath: Path, lang_name: str) -> FileNode:
+        node = FileNode(
+            path=str(filepath.relative_to(self.repo_path)),
+            language=lang_name,
+        )
+        try:
+            parser = get_parser(lang_name)
+            source_bytes = filepath.read_bytes()
+            tree = parser.parse(source_bytes)
+
+            fn_types    = set(_FN_TYPES.get(lang_name, []))
+            import_types = set(_IMPORT_TYPES.get(lang_name, []))
+
+            def walk(n):
+                if n.type in fn_types:
+                    name = _extract_name(n, lang_name)
+                    if name:
+                        node.functions.append(name)
+                if n.type in import_types:
+                    imp = _extract_import(n, lang_name, source_bytes)
+                    if imp:
+                        node.imports.append(imp)
+                for child in n.children:
+                    walk(child)
+
+            walk(tree.root_node)
+        except Exception as e:
+            print(f"[Graph] tree-sitter parse error on {filepath}: {e}")
         return node
 
     # ── Build graph ───────────────────────────────────────────────────────────
 
     def build(self) -> nx.DiGraph:
-        """Walk repo, parse all Python files, build directed dependency graph."""
-        py_files = [
-            f for f in self.repo_path.rglob("*.py")
-            if "venv" not in f.parts
+        """Walk repo, parse all supported files, build directed dependency graph."""
+        all_files = []
+        for ext in _EXT_TO_LANG:
+            all_files.extend(self.repo_path.rglob(f"*{ext}"))
+
+        # Skip venv, node_modules, hidden dirs
+        skip_parts = {"venv", "node_modules", "__pycache__", "target", "build", "dist"}
+        files = [
+            f for f in all_files
+            if not (set(f.parts) & skip_parts)
             and not any(part.startswith(".") for part in f.parts)
         ]
 
-        print(f"[Graph] Building dependency graph for {len(py_files)} file(s)...")
+        print(f"[Graph] Building dependency graph for {len(files)} file(s)...")
 
-        # First pass — parse all files
-        for filepath in py_files:
-            node = self._parse_python_file(filepath)
-            rel = node.path
-            self._file_nodes[rel] = node
-            self.graph.add_node(rel, functions=node.functions, imports=node.imports)
+        for filepath in files:
+            lang_name = _EXT_TO_LANG[filepath.suffix.lower()]
+            if lang_name == "python":
+                file_node = self._parse_python_file(filepath)
+            else:
+                file_node = self._parse_ts_file(filepath, lang_name)
 
-        # Second pass — connect edges based on imports
+            rel = file_node.path
+            self._file_nodes[rel] = file_node
+            self.graph.add_node(rel, language=lang_name,
+                                functions=file_node.functions,
+                                imports=file_node.imports)
+
+        # Connect edges based on imports
         module_to_file = self._build_module_map()
-
         for rel, node in self._file_nodes.items():
             for imp in node.imports:
                 target = module_to_file.get(imp)
@@ -87,27 +168,23 @@ class DependencyGraph:
         return self.graph
 
     def _build_module_map(self) -> dict[str, str]:
-        """Map module names to relative file paths."""
+        """Map module names / stems to relative file paths."""
         module_map = {}
         for rel in self._file_nodes:
-            # Convert path to module name: agents/scanner.py -> agents.scanner
-            module_name = rel.replace("/", ".").replace("\\", ".").removesuffix(".py")
-            module_map[module_name] = rel
-            # Also map just the filename stem for local imports
-            stem = Path(rel).stem
+            p = Path(rel)
+            stem = p.stem
+            # Python dot-module
+            py_module = rel.replace("/", ".").replace("\\", ".").removesuffix(".py")
+            module_map[py_module] = rel
             module_map[stem] = rel
+            # JS/TS: ./utils -> utils
+            module_map[f"./{stem}"] = rel
+            module_map[f"../{stem}"] = rel
         return module_map
 
     # ── Impact radius ─────────────────────────────────────────────────────────
 
     def get_impact_radius(self, filepath: str) -> dict:
-        """
-        For a given file, return:
-        - direct_dependents: files that directly import this file
-        - transitive_dependents: all files affected if this file changes
-        - impact_score: integer risk score
-        - risk_level: low / medium / high
-        """
         rel = str(Path(filepath).relative_to(self.repo_path)) \
             if Path(filepath).is_absolute() else filepath
 
@@ -120,10 +197,7 @@ class DependencyGraph:
                 "risk_level": "low",
             }
 
-        # Files that directly import this file
         direct = list(self.graph.predecessors(rel))
-
-        # All ancestors (transitive)
         try:
             transitive = list(nx.ancestors(self.graph, rel))
         except Exception:
@@ -145,17 +219,10 @@ class DependencyGraph:
         }
 
     def get_all_impact_radii(self) -> dict[str, dict]:
-        """Return impact radius for every file in the graph."""
         return {rel: self.get_impact_radius(rel) for rel in self._file_nodes}
 
-    # ── Function call map ─────────────────────────────────────────────────────
-
     def get_function_map(self) -> dict[str, list[str]]:
-        """Return {file: [list of functions defined in it]}"""
-        return {
-            rel: node.functions
-            for rel, node in self._file_nodes.items()
-        }
+        return {rel: node.functions for rel, node in self._file_nodes.items()}
 
     # ── Serialization ─────────────────────────────────────────────────────────
 
@@ -172,6 +239,64 @@ class DependencyGraph:
         with open(output_path, "w") as f:
             json.dump(data, f, indent=2)
         print(f"[Graph] Saved to {output_path}")
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _extract_name(node, lang_name: str) -> Optional[str]:
+    """Get the function/method name from a tree-sitter function node."""
+    # Most languages: look for first 'identifier' child
+    for child in node.children:
+        if child.type == "identifier":
+            return child.text.decode("utf-8", errors="ignore")
+        # Java / PHP: method name is often named 'name'
+        if child.type == "name":
+            return child.text.decode("utf-8", errors="ignore")
+    return None
+
+
+def _extract_import(node, lang_name: str, source_bytes: bytes) -> Optional[str]:
+    """Extract the imported module/path string from an import node."""
+    try:
+        if lang_name == "python":
+            # Handled by Python ast
+            return None
+        elif lang_name in ("javascript", "typescript"):
+            # import ... from "module"  or  require("module")
+            for child in node.children:
+                if child.type == "string":
+                    val = child.text.decode("utf-8", errors="ignore").strip("'\"` ")
+                    return val
+        elif lang_name == "java":
+            # import com.example.Foo;  ->  text minus 'import ' and ';'
+            text = node.text.decode("utf-8", errors="ignore")
+            text = text.replace("import", "").replace(";", "").strip()
+            # Return just the simple class name (last segment)
+            return text.split(".")[-1] if text else None
+        elif lang_name == "cpp":
+            # #include "header.h" or <header.h>
+            for child in node.children:
+                if child.type in ("string_literal", "system_lib_string"):
+                    val = child.text.decode("utf-8", errors="ignore").strip("<>\"")
+                    return Path(val).stem  # just the stem
+        elif lang_name == "php":
+            for child in node.children:
+                if child.type == "string":
+                    val = child.text.decode("utf-8", errors="ignore").strip("'\"")
+                    return Path(val).stem
+        elif lang_name == "go":
+            for child in node.children:
+                if child.type == "interpreted_string_literal":
+                    val = child.text.decode("utf-8", errors="ignore").strip('"')
+                    return val.split("/")[-1]  # last path segment
+        elif lang_name == "rust":
+            # use std::fs;  ->  take first identifier after 'use'
+            text = node.text.decode("utf-8", errors="ignore")
+            text = text.replace("use ", "").replace(";", "").strip()
+            return text.split("::")[-1] if text else None
+    except Exception:
+        pass
+    return None
 
 
 # ── CLI test ──────────────────────────────────────────────────────────────────

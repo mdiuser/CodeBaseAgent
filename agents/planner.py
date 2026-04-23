@@ -4,6 +4,22 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
 
+# Static fallback strategies per issue_type — used when LLM doesn't return one
+_FALLBACK_STRATEGIES: dict[str, str] = {
+    "undefined_name":  "Remove the unused import statement from the top of the file.",
+    "dead_code":       "Delete the unreachable or unused function/variable; if needed elsewhere, export it from a shared module.",
+    "complexity":      "Apply Extract Function refactoring — split the complex function into smaller, single-responsibility helpers.",
+    "deep_nesting":    "Flatten nested conditionals using early-return (guard clauses) or extract the inner block into a helper function.",
+    "long_function":   "Apply Extract Function refactoring to break the function into cohesive sub-functions of ≤30 lines each.",
+    "security":        "Replace the insecure API/pattern with its recommended secure equivalent (see description for specifics).",
+    "duplicate":       "Extract the duplicated block into a shared helper function and call it from both locations.",
+    "style":           "Apply the style fix described — rename, reformat, or restructure to match the project's coding conventions.",
+    "missing_docs":    "Add a concise docstring describing the function's purpose, parameters, and return value.",
+    "performance":     "Profile the hot path and apply the most impactful optimisation (caching, algorithm change, or I/O batching).",
+    "syntax_error":    "Fix the syntax error at the indicated line — check for missing colons, brackets, or indentation.",
+    "runtime_error":   "Add a guard check or try/except to handle the edge case that causes the runtime error.",
+}
+
 from google import genai
 from google.genai import types
 from groq import Groq
@@ -257,7 +273,9 @@ Be concise and direct. No bullet points."""
             # Check rejection memory
             rejected, reason = self._is_rejected(issue, rejections)
             score = self._score_issue(issue, impact)
-            strategy = strategies.get(issue.get("description", ""), "Refactor to improve quality.")
+            issue_type = issue.get("issue_type", "")
+            fallback = _FALLBACK_STRATEGIES.get(issue_type, "Refactor to improve quality.")
+            strategy = strategies.get(issue.get("description", ""), fallback)
 
             item = PlanItem(
                 issue_id=issue_id,

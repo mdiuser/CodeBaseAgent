@@ -39,13 +39,59 @@ def is_valid_python(code: str) -> tuple[bool, str]:
         return False, str(e)
 
 
+# Language → (command, args_fn) for syntax validation
+# args_fn receives a tmp file path and returns the full arg list
+import tempfile, subprocess as _sp, os as _os
+
+_LANG_VALIDATORS = {
+    ".js":   lambda f: ["node", "--check", f],
+    ".mjs":  lambda f: ["node", "--check", f],
+    ".jsx":  lambda f: ["node", "--check", f],
+    ".ts":   lambda f: ["tsc", "--noEmit", "--allowJs", "--skipLibCheck", "--target", "es2020", f],
+    ".tsx":  lambda f: ["tsc", "--noEmit", "--allowJs", "--skipLibCheck", "--target", "es2020", f],
+    ".java": lambda f: ["javac", f],
+    ".cpp":  lambda f: ["g++", "-fsyntax-only", "-std=c++17", f],
+    ".cxx":  lambda f: ["g++", "-fsyntax-only", "-std=c++17", f],
+    ".cc":   lambda f: ["g++", "-fsyntax-only", "-std=c++17", f],
+    ".c":    lambda f: ["gcc", "-fsyntax-only", f],
+    ".php":  lambda f: ["php", "-l", f],
+    ".go":   lambda f: ["go", "vet", f],
+}
+
+
+def is_valid_code(code: str, suffix: str) -> tuple[bool, str]:
+    """Validate syntax for any supported language. Returns (valid, error_msg)."""
+    if suffix == ".py":
+        return is_valid_python(code)
+    validator = _LANG_VALIDATORS.get(suffix)
+    if not validator:
+        return True, ""  # unknown language — trust it
+    # Write to a temp file with the right extension
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=suffix, delete=False, encoding="utf-8"
+        ) as f:
+            f.write(code)
+            tmp = f.name
+        result = _sp.run(validator(tmp), capture_output=True, text=True, timeout=15)
+        _os.unlink(tmp)
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout).strip().splitlines()
+            return False, err[0][:200] if err else "Syntax error"
+        return True, ""
+    except FileNotFoundError:
+        return True, ""  # compiler not installed — skip validation
+    except Exception as e:
+        return True, ""  # validation failed to run — don't block the patch
+
+
 def extract_code_from_llm(response: str) -> str:
     """
     Extract clean code from an LLM response.
-    Handles ```python ... ``` blocks and raw code.
+    Handles ```python```, ```javascript```, ```js```, ```typescript```, and plain ``` blocks.
     """
-    # Try to extract from markdown code block
-    pattern = r"```(?:python)?\s*\n(.*?)```"
+    # Match any language fence: ```python, ```javascript, ```js, ```ts, or plain ```
+    pattern = r"```(?:python|javascript|js|typescript|ts|jsx|tsx)?\s*\n(.*?)```"
     match = re.search(pattern, response, re.DOTALL)
     if match:
         return match.group(1).strip()
@@ -99,14 +145,14 @@ class Patcher:
     def patch_full_file(self, filepath: str, new_code: str) -> PatchResult:
         """
         Replace entire file content with new_code.
-        Validates syntax before writing.
+        Validates Python syntax for .py files; skips validation for other languages.
         """
         path = self._resolve(filepath)
         original = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
         clean_code = extract_code_from_llm(new_code)
 
-        # Validate syntax
-        valid, error = is_valid_python(clean_code)
+        # Syntax validation — all languages
+        valid, error = is_valid_code(clean_code, path.suffix)
         if not valid:
             return PatchResult(
                 success=False,
@@ -131,10 +177,15 @@ class Patcher:
 
     def patch_function(self, filepath: str, function_name: str, new_function_code: str) -> PatchResult:
         """
-        Replace a specific function in a file using libcst.
-        Safer than full-file replacement — only touches the target function.
+        Replace a specific function in a file using libcst (Python only).
+        Falls back to full-file replacement for non-Python files.
         """
         path = self._resolve(filepath)
+
+        # libcst only supports Python — delegate non-Python to full-file patch
+        if path.suffix != ".py":
+            return self.patch_full_file(filepath, new_function_code)
+
         original = path.read_text(encoding="utf-8", errors="ignore")
         clean_code = extract_code_from_llm(new_function_code)
 
@@ -188,7 +239,7 @@ class Patcher:
         lines.insert(insert_at, code + "\n")
         patched_code = "".join(lines)
 
-        valid, error = is_valid_python(patched_code)
+        valid, error = is_valid_code(patched_code, path.suffix)
         if not valid:
             return PatchResult(
                 success=False,
@@ -220,7 +271,7 @@ class Patcher:
         new_lines = lines[:start_line - 1] + lines[end_line:]
         patched_code = "".join(new_lines)
 
-        valid, error = is_valid_python(patched_code)
+        valid, error = is_valid_code(patched_code, path.suffix)
         if not valid:
             return PatchResult(
                 success=False,

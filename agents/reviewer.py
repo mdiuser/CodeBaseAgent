@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Optional
 
 from groq import Groq
+from google import genai
+from google.genai import types
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import config
@@ -36,9 +38,44 @@ class ReviewResult:
 
 class ReviewerAgent:
     def __init__(self):
-        self.client = Groq(api_key=config.GROQ_API_KEY)
+        self.groq = Groq(api_key=config.GROQ_API_KEY)
+        self.gemini = genai.Client(api_key=config.GEMINI_API_KEY)
+
+    def _call_llm(self, prompt: str) -> str:
+        """Try Groq first (faster/cheaper for review), fall back to Gemini on 429."""
+        try:
+            response = self.groq.chat.completions.create(
+                model=config.GROQ_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=500,
+            )
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            if "429" not in str(e) and "rate_limit" not in str(e).lower():
+                raise
+        print("[Reviewer] Groq rate limited. Falling back to Gemini Flash...")
+        response = self.gemini.models.generate_content(
+            model=config.GEMINI_FLASH,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=500),
+        )
+        return response.text.strip()
 
     # ── Build prompt ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _focused_window(code: str, issue_line: int, context: int = 60) -> str:
+        """Return ±context lines around issue_line. Falls back to full code if short."""
+        lines = code.splitlines()
+        if len(lines) <= context * 2:
+            return code
+        start = max(0, issue_line - context - 1)
+        end = min(len(lines), issue_line + context)
+        window = lines[start:end]
+        prefix = f"# ... (lines 1-{start} omitted)\n" if start > 0 else ""
+        suffix = f"\n# ... (lines {end+1}-{len(lines)} omitted)" if end < len(lines) else ""
+        return prefix + "\n".join(window) + suffix
 
     def _build_prompt(
         self,
@@ -48,26 +85,37 @@ class ReviewerAgent:
         explanation: str,
         iteration: int,
     ) -> str:
+        issue_line = issue.get("line", 1) or 1
+        lang = issue.get("language", "python")
+        fence = {
+            "python": "python", "javascript": "javascript",
+            "typescript": "typescript", "java": "java",
+            "cpp": "cpp", "c": "c", "php": "php",
+            "go": "go", "rust": "rust",
+        }.get(lang, lang)
+
+        orig_window = self._focused_window(original_code, issue_line)
+        fixed_window = self._focused_window(fixed_code, issue_line)
 
         return f"""You are a senior software engineer doing a strict code review.
 A junior engineer has proposed a fix for a code issue. Review it carefully.
 
 Original issue:
 - File: {issue.get('file')}
-- Line: {issue.get('line')}
+- Line: {issue_line}
 - Type: {issue.get('issue_type')}
 - Description: {issue.get('description')}
 
 Engineer's explanation: {explanation}
 
-Original code:
-```python
-{original_code[:4000]}
+Original code (focused around line {issue_line}):
+```{fence}
+{orig_window}
 ```
 
-Proposed fix:
-```python
-{fixed_code[:4000]}
+Proposed fix (focused around line {issue_line}):
+```{fence}
+{fixed_window}
 ```
 
 Review iteration: {iteration} of {config.MAX_REVIEW_ITERATIONS}
@@ -87,7 +135,7 @@ Respond with JSON only:
   "issues_found": ["list of specific problems found, empty if approved"]
 }}
 
-Approve if you are reasonably confident (>0.6) the fix is correct and safe. Do NOT reject just because the file appears truncated — assume the full file is shown.
+Approve if you are reasonably confident (>0.6) the fix is correct and safe. Do NOT reject because code is omitted — focus only on the changed area.
 JSON only. No markdown. No extra text."""
 
     # ── Review ────────────────────────────────────────────────────────────────
@@ -115,14 +163,7 @@ JSON only. No markdown. No extra text."""
         )
 
         try:
-            response = self.client.chat.completions.create(
-                model=config.GROQ_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                max_tokens=500,
-            )
-
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_llm(prompt)
 
             # Strip markdown if present
             if raw.startswith("```"):
@@ -199,6 +240,7 @@ JSON only. No markdown. No extra text."""
         reviewer_feedback = None
         final_code = ""
         final_review = None
+        final_function_name = None
 
         for iteration in range(1, max_iterations + 1):
             print(f"\n[ReviewLoop] Iteration {iteration}/{max_iterations}")
@@ -220,10 +262,11 @@ JSON only. No markdown. No extra text."""
                     feedback=f"Coder failed: {coder_result.error}",
                     issues_found=[coder_result.error],
                     iteration=iteration,
-                ), ""
+                ), "", None
 
             current_code = coder_result.generated_code
             final_code = current_code
+            final_function_name = coder_result.function_name
 
             # Reviewer evaluates
             review = self.review(
@@ -237,7 +280,7 @@ JSON only. No markdown. No extra text."""
 
             if review.approved:
                 print(f"[ReviewLoop] Approved on iteration {iteration}.")
-                return review, current_code
+                return review, current_code, final_function_name
 
             # Not approved — prepare feedback for next iteration
             reviewer_feedback = review.feedback
@@ -246,7 +289,7 @@ JSON only. No markdown. No extra text."""
 
         # Max iterations reached without approval
         print(f"[ReviewLoop] Max iterations reached. Returning best attempt.")
-        return final_review, final_code
+        return final_review, final_code, final_function_name
 
 
 # ── CLI test (requires API key) ───────────────────────────────────────────────

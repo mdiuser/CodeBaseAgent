@@ -8,6 +8,14 @@ vulture>=2.16
 tree-sitter>=0.21.3
 tree-sitter-languages>=1.10.2
 libcst>=1.8.6
+pyflakes>=3.2.0
+pylint>=3.3.0
+mypy>=1.15.0
+
+# Security scanning
+bandit>=1.8.3
+semgrep>=1.117.0
+safety>=3.5.0
 
 # Vector search / embeddings
 chromadb>=1.5.5
@@ -26,9 +34,11 @@ APScheduler>=3.11.2
 
 # UI
 streamlit>=1.55.0
+pandas>=2.2.0
 
 # Testing
 pytest>=9.0.2
+playwright>=1.49.0
 
 # Env / utilities
 python-dotenv>=1.2.2

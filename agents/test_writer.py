@@ -69,13 +69,52 @@ class TestWriterAgent:
         )
         return response.choices[0].message.content.strip()
 
+    _LANG_META = {
+        ".py":   {"lang": "python",     "framework": "pytest",   "fence": "python",     "ext": ".py",   "prefix": "test_"},
+        ".js":   {"lang": "javascript", "framework": "jest",     "fence": "javascript", "ext": ".test.js",  "prefix": ""},
+        ".mjs":  {"lang": "javascript", "framework": "jest",     "fence": "javascript", "ext": ".test.mjs", "prefix": ""},
+        ".ts":   {"lang": "typescript", "framework": "jest",     "fence": "typescript", "ext": ".test.ts",  "prefix": ""},
+        ".tsx":  {"lang": "typescript", "framework": "jest",     "fence": "typescript", "ext": ".test.tsx", "prefix": ""},
+        ".jsx":  {"lang": "javascript", "framework": "jest",     "fence": "javascript", "ext": ".test.jsx", "prefix": ""},
+        ".java": {"lang": "java",       "framework": "JUnit 5",  "fence": "java",       "ext": "Test.java", "prefix": ""},
+        ".cpp":  {"lang": "cpp",        "framework": "GoogleTest","fence": "cpp",       "ext": "_test.cpp", "prefix": ""},
+        ".cxx":  {"lang": "cpp",        "framework": "GoogleTest","fence": "cpp",       "ext": "_test.cxx", "prefix": ""},
+        ".cc":   {"lang": "cpp",        "framework": "GoogleTest","fence": "cpp",       "ext": "_test.cc",  "prefix": ""},
+        ".php":  {"lang": "php",        "framework": "PHPUnit",  "fence": "php",        "ext": "Test.php",  "prefix": ""},
+        ".go":   {"lang": "go",         "framework": "go test",  "fence": "go",         "ext": "_test.go",  "prefix": ""},
+        ".rs":   {"lang": "rust",       "framework": "cargo test","fence": "rust",      "ext": "_test.rs",  "prefix": ""},
+    }
+
+    def _get_lang_meta(self, source_file: str) -> dict:
+        suffix = Path(source_file).suffix.lower()
+        return self._LANG_META.get(suffix, self._LANG_META[".py"])
+
     def _get_test_file_path(self, source_file: str, repo_path: str) -> str:
         """Derive test file path from source file path."""
         source = Path(source_file)
-        # agents/scanner.py -> tests/test_scanner.py
-        test_name = f"test_{source.stem}.py"
-        test_path = Path(repo_path) / "tests" / test_name
-        return str(test_path)
+        meta = self._get_lang_meta(source_file)
+        prefix = meta["prefix"]
+        ext = meta["ext"]
+
+        if meta["lang"] == "python":
+            test_name = f"{prefix}{source.stem}{ext}"
+            return str(Path(repo_path) / "tests" / test_name)
+        elif meta["lang"] in ("javascript", "typescript"):
+            # Place test next to source: src/utils.js -> src/utils.test.js
+            test_name = f"{source.stem}{ext}"
+            return str(source.parent / test_name) if source.parent != Path(".") \
+                else str(Path(repo_path) / "tests" / test_name)
+        elif meta["lang"] == "java":
+            # MyClass.java -> MyClassTest.java
+            test_name = f"{source.stem}{ext}"
+            return str(Path(repo_path) / "tests" / test_name)
+        elif meta["lang"] == "go":
+            # utils.go -> utils_test.go (same package dir)
+            test_name = f"{source.stem}{ext}"
+            return str(source.parent / test_name)
+        else:
+            test_name = f"{prefix}{source.stem}{ext}"
+            return str(Path(repo_path) / "tests" / test_name)
 
     def _read_file(self, repo_path: str, filepath: str) -> str:
         path = Path(repo_path) / filepath
@@ -90,37 +129,89 @@ class TestWriterAgent:
         function_names: list[str],
         existing_tests: str = "",
     ) -> str:
-
+        meta = self._get_lang_meta(source_file)
+        lang_label = meta["lang"].capitalize()
+        framework = meta["framework"]
+        fence = meta["fence"]
         functions_text = ", ".join(function_names) if function_names else "all functions"
         existing_text = ""
         if existing_tests:
-            existing_text = f"\nExisting tests (do not duplicate):\n```python\n{existing_tests[:1000]}\n```\n"
+            existing_text = f"\nExisting tests (do not duplicate):\n```{fence}\n{existing_tests[:1000]}\n```\n"
 
-        return f"""You are an expert Python engineer writing pytest tests.
+        # Language-specific rules
+        lang_rules = {
+            "python": (
+                "1. Use pytest style (no unittest classes unless needed)\n"
+                "2. Use descriptive test function names: test_<function>_<scenario>\n"
+                "3. Mock external dependencies with pytest-mock or unittest.mock\n"
+                "4. Import the module correctly based on the file path"
+            ),
+            "javascript": (
+                "1. Use Jest (describe/it/expect)\n"
+                "2. Use descriptive test names inside describe('<function>', () => { ... })\n"
+                "3. Mock external dependencies with jest.mock() or jest.fn()\n"
+                "4. Use require() or import based on the file's module style"
+            ),
+            "typescript": (
+                "1. Use Jest with TypeScript (describe/it/expect)\n"
+                "2. Use descriptive test names inside describe('<function>', () => { ... })\n"
+                "3. Mock with jest.mock() and use proper TypeScript types\n"
+                "4. Import using ES module syntax"
+            ),
+            "java": (
+                "1. Use JUnit 5 (@Test, @BeforeEach, assertEquals, assertThrows)\n"
+                "2. Place tests in the same package as the class under test\n"
+                "3. Mock dependencies with Mockito (@Mock, @InjectMocks)\n"
+                "4. Class name must be <SourceClass>Test"
+            ),
+            "cpp": (
+                "1. Use GoogleTest (TEST(), EXPECT_EQ, ASSERT_THROW)\n"
+                "2. Include <gtest/gtest.h> and the source header\n"
+                "3. Group tests by function in TEST(SuiteName, TestName) blocks\n"
+                "4. Add int main() with RUN_ALL_TESTS()"
+            ),
+            "php": (
+                "1. Use PHPUnit (extends TestCase, public function test<Name>)\n"
+                "2. Use $this->assertEquals, $this->assertThrows\n"
+                "3. Mock dependencies with $this->createMock()\n"
+                "4. Class name must be <SourceClass>Test"
+            ),
+            "go": (
+                "1. Use the standard go test package (func TestXxx(t *testing.T))\n"
+                "2. Use t.Run() for sub-tests, t.Errorf() for failures\n"
+                "3. Use table-driven tests where applicable\n"
+                "4. Keep the same package name (or _test suffix)"
+            ),
+            "rust": (
+                "1. Use Rust's built-in test framework (#[cfg(test)], #[test])\n"
+                "2. Put tests in a mod tests block at the bottom of the file\n"
+                "3. Use assert_eq!, assert!, panic! appropriately\n"
+                "4. Use use super::* to import the module under test"
+            ),
+        }.get(meta["lang"], "1. Write idiomatic tests for the language and framework.")
+
+        return f"""You are an expert {lang_label} engineer writing {framework} tests.
 
 Source file: {source_file}
 Functions to test: {functions_text}
 
 Source code:
-```python
+```{fence}
 {file_content[:3000]}
 ```
 {existing_text}
 
-Write comprehensive pytest tests for the specified functions.
+Write comprehensive {framework} tests for the specified functions.
 
 Rules:
-1. Use pytest style (no unittest classes unless needed)
-2. Test normal cases, edge cases, and error cases
-3. Use descriptive test function names: test_<function>_<scenario>
-4. Mock external dependencies (API calls, file I/O, DB) with pytest-mock or unittest.mock
-5. Keep tests focused and independent
-6. Do NOT test private methods (starting with _) unless critical
-7. Import the module correctly based on the file path
+{lang_rules}
+- Test normal cases, edge cases, and error cases
+- Keep tests focused and independent
+- Do NOT test private methods unless critical
 
 Respond with JSON only:
 {{
-  "test_code": "complete pytest test file content",
+  "test_code": "complete {framework} test file content as a single string",
   "functions_covered": ["list", "of", "function", "names", "tested"]
 }}
 
@@ -207,8 +298,8 @@ JSON only. No markdown. No extra text."""
             )
 
         except json.JSONDecodeError as e:
-            import re
-            match = re.search(r"```(?:python)?\s*\n(.*?)```", raw, re.DOTALL)
+            _any_fence = r"```(?:\w+)?\s*\n(.*?)```"
+            match = re.search(_any_fence, raw, re.DOTALL)
             if match:
                 test_code = match.group(1).strip()
                 if write_to_disk:

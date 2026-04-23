@@ -19,10 +19,12 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
 GEMINI_FLASH = "gemini-2.5-flash"       # bulk scanning, planning, test writing
 GEMINI_PRO = "gemini-2.5-flash"         # fix generation (use flash if pro quota hit)
+GROQ_MODEL = "llama-3.3-70b-versatile"  # Groq fallback model
 
 # ── Agent settings ────────────────────────────────────────────────────────────
 
 MAX_REVIEW_ITERATIONS = 3
+MAX_HEAL_ATTEMPTS = 2
 DEFAULT_SCAN_HOUR = 2        # 2am daily scan
 COMPLEXITY_THRESHOLD = 10
 FUNCTION_LENGTH_THRESHOLD = 60

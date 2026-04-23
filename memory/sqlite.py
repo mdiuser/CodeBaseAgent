@@ -118,6 +118,19 @@ class SQLiteMemory:
                 exit_code   INTEGER,
                 executed_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS fix_outcomes (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                fix_id          INTEGER NOT NULL,
+                scan_id         TEXT NOT NULL,
+                file            TEXT NOT NULL,
+                issue_type      TEXT NOT NULL,
+                predicted_conf  REAL NOT NULL,
+                reviewer_iters  INTEGER DEFAULT 1,
+                outcome         TEXT NOT NULL,
+                false_positive  INTEGER DEFAULT 0,
+                recorded_at     TEXT NOT NULL
+            );
         """)
         self.conn.commit()
 
@@ -143,6 +156,19 @@ class SQLiteMemory:
             "SELECT * FROM scans ORDER BY started_at DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
+
+    def get_all_scans(self, limit: int = 50) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM scans ORDER BY started_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_issues_for_scan(self, scan_id: str) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM issues WHERE scan_id=? ORDER BY severity DESC",
+            (scan_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ── Issues ────────────────────────────────────────────────────────────────
 
@@ -224,6 +250,20 @@ class SQLiteMemory:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_applied_fixes(self, limit: int = 30) -> list[dict]:
+        """Return all fixes with status='applied', most recent first."""
+        rows = self.conn.execute(
+            "SELECT * FROM fixes WHERE status='applied' ORDER BY created_at DESC LIMIT ?",
+            (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_fix_by_id(self, fix_id: int) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT * FROM fixes WHERE id=?", (fix_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
     # ── Rejections (preference memory) ───────────────────────────────────────
 
     def save_rejection(self, file: str, issue_type: str, description: str, reason: str = ""):
@@ -275,6 +315,128 @@ class SQLiteMemory:
         return [dict(r) for r in rows]
 
     # ── Stats ─────────────────────────────────────────────────────────────────
+
+    def get_scan_trends(self, limit: int = 30) -> list[dict]:
+        """
+        Return per-scan aggregated data for trend charts.
+        Each row: {scan_id, started_at, total_issues, high, medium, low,
+                   fixed, security, duplicate, performance, missing_docs}
+        """
+        scans = self.conn.execute(
+            "SELECT id, started_at, total_issues FROM scans "
+            "WHERE status='done' ORDER BY started_at ASC LIMIT ?", (limit,)
+        ).fetchall()
+
+        rows = []
+        for s in scans:
+            sid = s["id"]
+            counts = self.conn.execute(
+                "SELECT severity, COUNT(*) c FROM issues WHERE scan_id=? GROUP BY severity",
+                (sid,)
+            ).fetchall()
+            sev = {r["severity"]: r["c"] for r in counts}
+
+            types = self.conn.execute(
+                "SELECT issue_type, COUNT(*) c FROM issues WHERE scan_id=? GROUP BY issue_type",
+                (sid,)
+            ).fetchall()
+            typ = {r["issue_type"]: r["c"] for r in types}
+
+            fixed = self.conn.execute(
+                "SELECT COUNT(*) FROM fixes WHERE scan_id=? AND status='applied'",
+                (sid,)
+            ).fetchone()[0]
+
+            rows.append({
+                "scan_id":      sid,
+                "started_at":   s["started_at"][:16],
+                "total_issues": s["total_issues"] or 0,
+                "high":         sev.get("high", 0),
+                "medium":       sev.get("medium", 0),
+                "low":          sev.get("low", 0),
+                "fixed":        fixed,
+                "security":     typ.get("security", 0),
+                "duplicate":    typ.get("duplicate", 0),
+                "performance":  typ.get("performance", 0),
+                "missing_docs": typ.get("missing_docs", 0),
+            })
+        return rows
+
+    # ── Evaluation metrics ────────────────────────────────────────────────────
+
+    def record_fix_outcome(
+        self,
+        fix_id: int,
+        scan_id: str,
+        file: str,
+        issue_type: str,
+        predicted_conf: float,
+        reviewer_iters: int,
+        outcome: str,          # "applied" | "rejected" | "tests_failed" | "merge_failed"
+        false_positive: bool = False,
+    ):
+        self.conn.execute(
+            """INSERT INTO fix_outcomes
+               (fix_id, scan_id, file, issue_type, predicted_conf, reviewer_iters,
+                outcome, false_positive, recorded_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (fix_id or 0, scan_id, file, issue_type, predicted_conf,
+             reviewer_iters, outcome, int(false_positive), datetime.now().isoformat())
+        )
+        self.conn.commit()
+
+    def get_evaluation_summary(self) -> dict:
+        """Return aggregated evaluation metrics."""
+        total = self.conn.execute("SELECT COUNT(*) FROM fix_outcomes").fetchone()[0]
+        if not total:
+            return {"total": 0}
+
+        applied = self.conn.execute(
+            "SELECT COUNT(*) FROM fix_outcomes WHERE outcome='applied'"
+        ).fetchone()[0]
+        false_pos = self.conn.execute(
+            "SELECT COUNT(*) FROM fix_outcomes WHERE false_positive=1"
+        ).fetchone()[0]
+        avg_conf = self.conn.execute(
+            "SELECT AVG(predicted_conf) FROM fix_outcomes"
+        ).fetchone()[0] or 0.0
+        avg_iters = self.conn.execute(
+            "SELECT AVG(reviewer_iters) FROM fix_outcomes"
+        ).fetchone()[0] or 0.0
+
+        by_type = self.conn.execute(
+            """SELECT issue_type,
+                      COUNT(*) total,
+                      SUM(CASE WHEN outcome='applied' THEN 1 ELSE 0 END) applied
+               FROM fix_outcomes GROUP BY issue_type"""
+        ).fetchall()
+
+        # Confidence calibration buckets: predicted vs actual success rate
+        buckets = self.conn.execute(
+            """SELECT
+                 CAST(predicted_conf * 10 AS INTEGER) / 10.0 AS bucket,
+                 COUNT(*) total,
+                 SUM(CASE WHEN outcome='applied' THEN 1 ELSE 0 END) applied
+               FROM fix_outcomes GROUP BY bucket ORDER BY bucket"""
+        ).fetchall()
+
+        return {
+            "total": total,
+            "applied": applied,
+            "fix_success_rate": round(applied / total, 3) if total else 0,
+            "false_positive_count": false_pos,
+            "false_positive_rate": round(false_pos / total, 3) if total else 0,
+            "avg_confidence": round(avg_conf, 3),
+            "avg_reviewer_iters": round(avg_iters, 2),
+            "by_issue_type": [dict(r) for r in by_type],
+            "calibration": [dict(r) for r in buckets],
+        }
+
+    def get_recent_outcomes(self, limit: int = 20) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM fix_outcomes ORDER BY recorded_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_stats(self) -> dict:
         total_issues = self.conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0]
