@@ -60,6 +60,7 @@ def run_scan_job(repo_path: str, full_scan: bool = False):
 
         mem.save_issues_bulk(issue_records)
         mem.finish_scan(scan_id, total_issues=len(issues))
+        mem.record_health_score(scan_id, repo_path, issues)
 
         results = {
             "scan_id": scan_id,

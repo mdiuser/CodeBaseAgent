@@ -131,6 +131,18 @@ class SQLiteMemory:
                 false_positive  INTEGER DEFAULT 0,
                 recorded_at     TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS health_scores (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id      TEXT NOT NULL,
+                repo_path    TEXT NOT NULL,
+                score        REAL NOT NULL,
+                total_issues INTEGER DEFAULT 0,
+                high_count   INTEGER DEFAULT 0,
+                med_count    INTEGER DEFAULT 0,
+                low_count    INTEGER DEFAULT 0,
+                recorded_at  TEXT NOT NULL
+            );
         """)
         self.conn.commit()
 
@@ -431,6 +443,34 @@ class SQLiteMemory:
             "by_issue_type": [dict(r) for r in by_type],
             "calibration": [dict(r) for r in buckets],
         }
+
+    def record_health_score(self, scan_id: str, repo_path: str, issues: list) -> float:
+        high = sum(1 for i in issues if i.get("severity") == "high")
+        med  = sum(1 for i in issues if i.get("severity") == "medium")
+        low  = sum(1 for i in issues if i.get("severity") == "low")
+        score = max(0.0, min(100.0, 100.0 - (high * 5 + med * 2 + low * 0.5)))
+        self.conn.execute(
+            """INSERT INTO health_scores
+               (scan_id, repo_path, score, total_issues, high_count, med_count, low_count, recorded_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (scan_id, repo_path, round(score, 1), len(issues),
+             high, med, low, datetime.now().isoformat())
+        )
+        self.conn.commit()
+        return score
+
+    def get_health_trend(self, limit: int = 30) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT scan_id, score, total_issues, high_count, med_count, low_count, recorded_at "
+            "FROM health_scores ORDER BY recorded_at ASC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_latest_health_score(self) -> float:
+        row = self.conn.execute(
+            "SELECT score FROM health_scores ORDER BY recorded_at DESC LIMIT 1"
+        ).fetchone()
+        return row[0] if row else None
 
     def get_recent_outcomes(self, limit: int = 20) -> list[dict]:
         rows = self.conn.execute(

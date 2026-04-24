@@ -17,7 +17,8 @@ _FALLBACK_STRATEGIES: dict[str, str] = {
     "missing_docs":    "Add a concise docstring describing the function's purpose, parameters, and return value.",
     "performance":     "Profile the hot path and apply the most impactful optimisation (caching, algorithm change, or I/O batching).",
     "syntax_error":    "Fix the syntax error at the indicated line — check for missing colons, brackets, or indentation.",
-    "runtime_error":   "Add a guard check or try/except to handle the edge case that causes the runtime error.",
+    "runtime_error":      "Add a guard check or try/except to handle the edge case that causes the runtime error.",
+    "missing_type_hints": "Add PEP 484 type annotations to all function arguments and the return type.",
 }
 
 from google import genai
@@ -300,8 +301,9 @@ Be concise and direct. No bullet points."""
             else:
                 plan_items.append(item)
 
-        # Sort by priority score descending
-        plan_items.sort(key=lambda x: x.priority_score, reverse=True)
+        # Sort: high severity first, then lowest impact radius (safest high-value fix first)
+        _sev_order = {"high": 0, "medium": 1, "low": 2}
+        plan_items.sort(key=lambda x: (_sev_order.get(x.severity, 2), x.impact_radius))
 
         summary = self._get_plan_summary(plan_items)
 

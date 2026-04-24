@@ -539,6 +539,36 @@ tab_scan, tab_runtime, tab_plan, tab_fix, tab_history, tab_stats = st.tabs([
 with tab_scan:
     st.header("Scan Results")
 
+    # ── Natural language issue search ─────────────────────────────────────────
+    nl_query = st.text_input(
+        "🔍 Search issues in plain English",
+        placeholder="e.g. security issues in auth files  |  unused code in scanner  |  complex functions",
+        key="nl_search",
+    )
+    if nl_query and st.session_state.agent:
+        with st.spinner("Searching..."):
+            try:
+                hits = st.session_state.agent.rag.search(nl_query, n_results=8)
+                if hits:
+                    st.markdown(f"**{len(hits)} relevant code section(s) found:**")
+                    for hit in hits:
+                        meta = hit.get("metadata", {})
+                        score = hit.get("distance", 1.0)
+                        relevance = max(0, round((1 - score) * 100))
+                        with st.expander(
+                            f"📄 `{meta.get('file','?')}` lines {meta.get('start_line','?')}–{meta.get('end_line','?')} "
+                            f"— {relevance}% relevant"
+                        ):
+                            st.code(hit.get("text", "")[:600], language="python")
+                else:
+                    st.info("No matching code sections found. Try a different query.")
+            except Exception as e:
+                st.warning(f"Search unavailable: {e}")
+    elif nl_query and not st.session_state.agent:
+        st.warning("Connect to a repository first to enable search.")
+
+    st.divider()
+
     if not st.session_state.scan_results:
         st.info("No scan results yet. Run a scan or load a previous one from the sidebar.")
     else:
@@ -1013,9 +1043,47 @@ with tab_stats:
         col3.metric("Rejected", stats.get("rejected", 0))
         col4.metric("Open Issues", stats.get("open", 0))
 
-        # ── Trends dashboard ──────────────────────────────────────
         from memory.sqlite import SQLiteMemory as _SQLiteMem
         _mem = _SQLiteMem()
+
+        # ── Code Health Score ─────────────────────────────────────
+        st.divider()
+        st.subheader("🏥 Code Health Score")
+        health_trend = _mem.get_health_trend(limit=30)
+        latest_score = _mem.get_latest_health_score()
+
+        if latest_score is not None:
+            score_color = "#27ae60" if latest_score >= 70 else "#f39c12" if latest_score >= 40 else "#e74c3c"
+            grade = "A" if latest_score >= 90 else "B" if latest_score >= 70 else "C" if latest_score >= 50 else "D" if latest_score >= 30 else "F"
+            st.markdown(
+                f'<div style="display:flex;align-items:center;gap:24px;margin:8px 0">'
+                f'<div style="background:white;border-radius:12px;padding:20px 32px;box-shadow:0 2px 8px rgba(0,0,0,.08);text-align:center">'
+                f'<div style="font-size:48px;font-weight:700;color:{score_color}">{latest_score:.0f}</div>'
+                f'<div style="font-size:13px;color:#666;margin-top:4px">Health Score / 100</div>'
+                f'</div>'
+                f'<div style="background:white;border-radius:12px;padding:20px 32px;box-shadow:0 2px 8px rgba(0,0,0,.08);text-align:center">'
+                f'<div style="font-size:48px;font-weight:700;color:{score_color}">{grade}</div>'
+                f'<div style="font-size:13px;color:#666;margin-top:4px">Grade</div>'
+                f'</div>'
+                f'<div style="font-size:13px;color:#555;max-width:280px">'
+                f'Score = 100 − (high×5 + medium×2 + low×0.5). '
+                f'Improves automatically as fixes are applied.'
+                f'</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.info("Run a scan to generate your first health score.")
+
+        if len(health_trend) >= 2:
+            import pandas as pd
+            hdf = pd.DataFrame(health_trend)
+            hdf["recorded_at"] = hdf["recorded_at"].str[:16]
+            hdf = hdf.set_index("recorded_at")
+            st.caption("Health score trend")
+            st.line_chart(hdf[["score"]], height=160)
+
+        # ── Trends dashboard ──────────────────────────────────────
         trends = _mem.get_scan_trends(limit=30)
 
         if len(trends) >= 2:
@@ -1172,6 +1240,71 @@ with tab_stats:
                 st.info("No agent-fix branches found.")
         except Exception as e:
             st.error(f"Branch manager error: {e}")
+
+        # ── Interactive Dependency Graph ──────────────────────────
+        st.divider()
+        st.subheader("🕸️ Dependency Graph")
+        st.caption("Interactive map of file dependencies — node size = number of dependents, color = issue count.")
+        if st.button("🔄 Build / Refresh Graph", width="stretch", type="secondary"):
+            with st.spinner("Building dependency graph..."):
+                try:
+                    from core.graph import DependencyGraph
+                    dg = DependencyGraph(st.session_state.repo_path)
+                    dg.build()
+                    G = dg.graph
+
+                    if len(G.nodes) == 0:
+                        st.warning("No dependencies found in this repository.")
+                    else:
+                        # Limit to top 40 nodes by degree to keep graph readable
+                        if len(G.nodes) > 40:
+                            top = sorted(G.degree(), key=lambda x: x[1], reverse=True)[:40]
+                            top_names = {n for n, _ in top}
+                            G = G.subgraph(top_names).copy()
+
+                        # Count issues per file from latest scan
+                        issue_counts: dict[str, int] = {}
+                        if st.session_state.scan_results:
+                            for iss in st.session_state.scan_results.get("issues", []):
+                                f = iss.get("file", "")
+                                issue_counts[f] = issue_counts.get(f, 0) + 1
+
+                        from pyvis.network import Network
+                        import streamlit.components.v1 as _components
+
+                        net = Network(height="520px", width="100%", directed=True,
+                                      bgcolor="#0e1117", font_color="white")
+                        net.set_options("""{
+                          "nodes": {"font": {"size": 11}},
+                          "edges": {"arrows": {"to": {"enabled": true, "scaleFactor": 0.5}},
+                                    "color": {"color": "#555"}},
+                          "physics": {"stabilization": {"iterations": 100}}
+                        }""")
+
+                        for node in G.nodes():
+                            label = node.split("/")[-1]  # filename only
+                            issues_n = issue_counts.get(node, 0)
+                            degree = G.degree(node)
+                            # Color: red if has issues, green if clean
+                            color = "#e74c3c" if issues_n > 0 else "#27ae60"
+                            size = max(10, min(40, 10 + degree * 3))
+                            net.add_node(node, label=label, title=f"{node}\n{issues_n} issue(s)",
+                                         color=color, size=size)
+
+                        for src, dst in G.edges():
+                            if src in [n["id"] for n in net.nodes] and dst in [n["id"] for n in net.nodes]:
+                                net.add_edge(src, dst)
+
+                        html_graph = net.generate_html()
+                        st.session_state["dep_graph_html"] = html_graph
+                        st.success(f"Graph built: {len(G.nodes)} nodes, {len(G.edges())} edges.")
+                except Exception as e:
+                    st.error(f"Dependency graph error: {e}")
+
+        if st.session_state.get("dep_graph_html"):
+            import streamlit.components.v1 as _components
+            _components.html(st.session_state["dep_graph_html"], height=540, scrolling=False)
+            st.caption("🔴 Red = has open issues  |  🟢 Green = clean  |  Node size = number of dependents")
 
         # ── Benchmark ─────────────────────────────────────────────
         st.divider()

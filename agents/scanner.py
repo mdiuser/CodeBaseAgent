@@ -75,6 +75,8 @@ class Scanner:
     def __init__(self, repo_path: str):
         self.repo_path = Path(repo_path).resolve()
         self.repo = git.Repo(self.repo_path)
+        from core.agent_config import load_agent_config
+        self.cfg = load_agent_config(str(self.repo_path))
 
     # ── Git: get changed files since last commit ──────────────────────────────
 
@@ -136,10 +138,10 @@ class Scanner:
         files = []
         for ext in EXTENSION_TO_LANGUAGE:
             files.extend(self.repo_path.rglob(f"*{ext}"))
-        # Skip venv and hidden dirs
         return [
             f for f in files
-            if "venv" not in f.parts
+            if not self.cfg.is_path_excluded(str(f.relative_to(self.repo_path)))
+            and "venv" not in f.parts
             and "node_modules" not in f.parts
             and not any(part.startswith(".") for part in f.parts)
         ]
@@ -299,6 +301,122 @@ class Scanner:
                 walk(child)
 
         walk(tree.root_node)
+        return issues
+
+    # ── Hardcoded secrets detection ───────────────────────────────────────────
+
+    def _check_hardcoded_secrets(self, filepath: Path) -> list[Issue]:
+        import re
+        issues = []
+        try:
+            source = filepath.read_text(encoding="utf-8", errors="ignore")
+            patterns = [
+                (r'(?i)(password|passwd|pwd)\s*=\s*["\'][^"\']{4,}["\']', "Hardcoded password"),
+                (r'(?i)(api_key|apikey|api_secret)\s*=\s*["\'][^"\']{8,}["\']', "Hardcoded API key"),
+                (r'(?i)(secret|token|auth_token)\s*=\s*["\'][^"\']{8,}["\']', "Hardcoded secret/token"),
+                (r'(?i)(aws_access_key_id|aws_secret)\s*=\s*["\'][^"\']{8,}["\']', "Hardcoded AWS credential"),
+            ]
+            for lineno, line in enumerate(source.splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#") or stripped.startswith("//"):
+                    continue
+                if "os.getenv" in line or "environ" in line or "getenv" in line:
+                    continue
+                if "your_" in line.lower() or "example" in line.lower() or "placeholder" in line.lower():
+                    continue
+                for pattern, label in patterns:
+                    if re.search(pattern, line):
+                        issues.append(Issue(
+                            file=str(filepath.relative_to(self.repo_path)),
+                            line=lineno,
+                            issue_type="security",
+                            severity="high",
+                            description=f"{label} detected — move to environment variable",
+                            language=EXTENSION_TO_LANGUAGE.get(filepath.suffix, "unknown"),
+                            extra={"pattern": "hardcoded_secret"},
+                        ))
+                        break
+        except Exception as e:
+            print(f"[Scanner] Secret detection error on {filepath}: {e}")
+        return issues
+
+    # ── Missing type hints (Python only) ─────────────────────────────────────
+
+    def _check_missing_type_hints(self, filepath: Path) -> list[Issue]:
+        import ast as _ast
+        if filepath.suffix != ".py":
+            return []
+        issues = []
+        try:
+            source = filepath.read_text(encoding="utf-8", errors="ignore")
+            tree = _ast.parse(source)
+            count = 0
+            for node in _ast.walk(tree):
+                if not isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                    continue
+                if node.name.startswith("_") or node.name in ("setUp", "tearDown"):
+                    continue
+                args = node.args
+                all_args = args.args + args.posonlyargs + args.kwonlyargs
+                missing = [a.arg for a in all_args if a.arg != "self" and a.annotation is None]
+                no_return = node.returns is None
+                if missing or no_return:
+                    parts = []
+                    if missing:
+                        parts.append(f"args {missing}")
+                    if no_return:
+                        parts.append("return type")
+                    issues.append(Issue(
+                        file=str(filepath.relative_to(self.repo_path)),
+                        line=node.lineno,
+                        issue_type="missing_type_hints",
+                        severity="low",
+                        description=f"Function '{node.name}' missing type hints: {', '.join(parts)}",
+                        language="python",
+                        extra={"name": node.name, "missing_args": missing},
+                    ))
+                    count += 1
+                    if count >= 10:
+                        break
+        except Exception as e:
+            print(f"[Scanner] Type hint check error on {filepath}: {e}")
+        return issues
+
+    # ── SQL injection pattern detection ──────────────────────────────────────
+
+    def _check_sql_injection(self, filepath: Path) -> list[Issue]:
+        import re
+        if filepath.suffix not in (".py", ".js", ".ts", ".php"):
+            return []
+        issues = []
+        try:
+            source = filepath.read_text(encoding="utf-8", errors="ignore")
+            sql_patterns = [
+                r'(?i)(SELECT|INSERT|UPDATE|DELETE|DROP).{0,60}["\'\s]\s*\+\s*\w',
+                r'(?i)(SELECT|INSERT|UPDATE|DELETE|DROP).{0,60}%s.{0,40}%\s*[\(\[\{]',
+                r'(?i)(SELECT|INSERT|UPDATE|DELETE|DROP).{0,60}f["\'].{0,60}\{',
+            ]
+            for lineno, line in enumerate(source.splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#") or stripped.startswith("//"):
+                    continue
+                for pattern in sql_patterns:
+                    if re.search(pattern, line):
+                        issues.append(Issue(
+                            file=str(filepath.relative_to(self.repo_path)),
+                            line=lineno,
+                            issue_type="security",
+                            severity="high",
+                            description=(
+                                "Possible SQL injection: query built with string interpolation "
+                                "— use parameterized queries"
+                            ),
+                            language=EXTENSION_TO_LANGUAGE.get(filepath.suffix, "unknown"),
+                            extra={"pattern": "sql_injection"},
+                        ))
+                        break
+        except Exception as e:
+            print(f"[Scanner] SQL injection check error on {filepath}: {e}")
         return issues
 
     # ── ESLint: JavaScript / TypeScript static analysis ───────────────────────
@@ -487,6 +605,49 @@ class Scanner:
                     language=iss.get("language", "unknown"),
                     extra=iss.get("extra", {}),
                 ))
+
+        # ── Pass 6: Hardcoded secrets + SQL injection + missing type hints ───────
+        existing_keys = {(i.file, i.line, i.description[:60]) for i in all_issues}
+        for filepath in files:
+            rel = str(filepath.relative_to(self.repo_path))
+            if rel in syntax_files_with_errors:
+                continue
+            extra_issues = (
+                self._check_hardcoded_secrets(filepath)
+                + self._check_sql_injection(filepath)
+                + self._check_missing_type_hints(filepath)
+            )
+            for iss in extra_issues:
+                key = (iss.file, iss.line, iss.description[:60])
+                if key not in existing_keys:
+                    existing_keys.add(key)
+                    all_issues.append(iss)
+
+        # ── Apply config filters ──────────────────────────────────────────────
+        # 1. Severity threshold
+        all_issues = [i for i in all_issues if self.cfg.passes_severity_threshold(i.severity)]
+
+        # 2. Disabled checks
+        _check_map = {
+            "complexity": "complexity", "dead_code": "dead_code",
+            "security": "security", "missing_type_hints": "type_hints",
+            "duplicate": "duplicate", "deep_nesting": "deep_nesting",
+            "style": "long_function",
+        }
+        all_issues = [
+            i for i in all_issues
+            if self.cfg.is_check_enabled(_check_map.get(i.issue_type, i.issue_type))
+        ]
+
+        # 3. Max issues per file
+        from collections import defaultdict
+        per_file: dict[str, int] = defaultdict(int)
+        filtered: list[Issue] = []
+        for iss in all_issues:
+            if per_file[iss.file] < self.cfg.max_issues_per_file:
+                filtered.append(iss)
+                per_file[iss.file] += 1
+        all_issues = filtered
 
         print(f"[Scanner] Found {len(all_issues)} issue(s).")
         return all_issues
